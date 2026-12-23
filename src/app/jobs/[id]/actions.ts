@@ -139,11 +139,14 @@ export type RestoreDoorInput = {
     floor: string | null;
     position: number;
     tested_at: string | null;
+    template_id: string | null;
   };
   items: {
     originalId: string;
     name: string;
     note: string | null;
+    ip_address: string | null;
+    mac_address: string | null;
     photo_storage_path: string | null;
     photo_uploaded_at: string | null;
     completed_at: string | null;
@@ -184,6 +187,7 @@ export async function restoreDoorAction(
       floor: input.door.floor,
       position: input.door.position,
       tested_at: input.door.tested_at,
+      template_id: input.door.template_id,
     })
     .select("id")
     .single();
@@ -200,6 +204,8 @@ export async function restoreDoorAction(
       door_id: newDoor.id,
       name: it.name,
       note: it.note,
+      ip_address: it.ip_address,
+      mac_address: it.mac_address,
       photo_storage_path: it.photo_storage_path,
       photo_uploaded_at: it.photo_uploaded_at,
       completed_at: it.completed_at,

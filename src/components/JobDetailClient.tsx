@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
@@ -68,6 +68,12 @@ import {
 import { firstNameFromEmail } from "@/lib/email";
 import { useSoftDelete } from "@/lib/use-soft-delete";
 import { useAnchorRect } from "@/lib/use-anchor-rect";
+import { useStableCallback } from "@/lib/use-stable-callback";
+import { useStoredBoolean } from "@/lib/use-stored-boolean";
+import { createRowSaver } from "@/lib/row-saver";
+import { fetchJobBundle } from "@/lib/job-queries";
+import { createDoors } from "@/lib/create-doors";
+import { exportDateLabel } from "@/lib/export-date";
 import { mergeConcurrentText } from "@/lib/merge-text";
 import { requestPrint } from "@/lib/print";
 import {
@@ -114,6 +120,25 @@ type SaveTracker = { begin: () => void; end: () => void };
 const noopTracker: SaveTracker = { begin: () => {}, end: () => {} };
 const SaveTrackerContext = createContext<SaveTracker>(noopTracker);
 
+// Row edits for every card in the editor. One shared saver is what lets
+// rapid taps across items and doors land without clobbering each other.
+type JobRows = {
+  saveDoor: RowSaver<JobDoor>["save"];
+  saveItem: RowSaver<JobDoorItem>["save"];
+  addItem: (item: JobDoorItem) => void;
+  removeItem: (id: string) => void;
+};
+type RowSaver<T extends { id: string }> = ReturnType<typeof createRowSaver<T>>;
+const JobRowsContext = createContext<JobRows | null>(null);
+function useJobRows(): JobRows {
+  const rows = useContext(JobRowsContext);
+  if (!rows) throw new Error("JobRowsContext is missing");
+  return rows;
+}
+
+const DELETED_ELSEWHERE =
+  "it may have been deleted on another device. Pull down to refresh.";
+
 // Photo viewer context so any nested photo grid (item photos, door
 // photos, panel photos, job photos) can open the in-app fullscreen
 // modal without each one carrying its own state + modal. Click
@@ -135,6 +160,22 @@ async function withTrack<T>(
   } finally {
     tracker.end();
   }
+}
+
+// Shared empty list, so a door with no rows keeps the same prop.
+const NO_ROWS: never[] = [];
+
+// A refetch can overtake an edit still on its way to the server; keep
+// the edited copy of those rows rather than flashing the old value.
+function keepRowsBeingSaved<T extends { id: string }>(
+  current: T[],
+  fresh: T[],
+  isSaving: (id: string) => boolean,
+): T[] {
+  const mine = new Map(
+    current.filter((row) => isSaving(row.id)).map((row) => [row.id, row]),
+  );
+  return mine.size ? fresh.map((row) => mine.get(row.id) ?? row) : fresh;
 }
 
 const inputClass =
@@ -386,27 +427,54 @@ export function JobDetailClient({
 
   const [pendingSaves, setPendingSaves] = useState(0);
   const [savedFlash, setSavedFlash] = useState(false);
-  const savedFlashTimer = useRef<number | null>(null);
-  const saveTracker = useMemo<SaveTracker>(
-    () => ({
-      begin: () => setPendingSaves((c) => c + 1),
-      end: () =>
-        setPendingSaves((c) => {
-          const next = Math.max(0, c - 1);
-          if (next === 0 && c > 0) {
-            if (savedFlashTimer.current)
-              window.clearTimeout(savedFlashTimer.current);
-            setSavedFlash(true);
-            savedFlashTimer.current = window.setTimeout(
-              () => setSavedFlash(false),
-              1600,
-            );
-          }
-          return next;
-        }),
-    }),
-    [],
-  );
+  const [saveTracker] = useState<SaveTracker>(() => {
+    let active = 0;
+    let flashTimer: number | undefined;
+    return {
+      begin: () => {
+        active++;
+        setPendingSaves(active);
+      },
+      end: () => {
+        active = Math.max(0, active - 1);
+        setPendingSaves(active);
+        if (active > 0) return;
+        window.clearTimeout(flashTimer);
+        setSavedFlash(true);
+        flashTimer = window.setTimeout(() => setSavedFlash(false), 1600);
+      },
+    };
+  });
+
+  const [{ doorSaver, itemSaver }] = useState(() => {
+    const makeSaver = <T extends { id: string }>(
+      table: "job_doors" | "job_door_items",
+      setRows: React.Dispatch<React.SetStateAction<T[]>>,
+    ) =>
+      createRowSaver<T>({
+        write: (id, patch) =>
+          withTrack(saveTracker, async () => {
+            const { data, error } = await createClient()
+              .from(table)
+              .update(patch as never)
+              .eq("id", id)
+              .select("*")
+              .maybeSingle();
+            if (error) return { ok: false, error: error.message };
+            if (!data) return { ok: false, error: DELETED_ELSEWHERE };
+            return { ok: true, row: data as T };
+          }),
+        replaceRow: (id, update) =>
+          setRows((current) =>
+            current.map((row) => (row.id === id ? update(row) : row)),
+          ),
+        onError: (message) => alert(`Couldn't save: ${message}`),
+      });
+    return {
+      doorSaver: makeSaver<JobDoor>("job_doors", setDoors),
+      itemSaver: makeSaver<JobDoorItem>("job_door_items", setItems),
+    };
+  });
 
   // Tracks door IDs belonging to this job. job_door_items has no job_id
   // column so we filter incoming item events client-side via this set.
@@ -418,20 +486,36 @@ export function JobDetailClient({
   // naive [...current, door] append shows the same row twice (both
   // copies sharing one DB id, so deleting "one" removed both and a
   // refresh collapsed them). All local add paths go through these.
-  const addDoorDeduped = (door: JobDoor) => {
+  const addDoorDeduped = useCallback((door: JobDoor) => {
     doorIdsRef.current.add(door.id);
     setDoors((current) =>
       current.some((d) => d.id === door.id) ? current : [...current, door],
     );
-  };
-  const addItemsDeduped = (newItems: JobDoorItem[]) => {
+  }, []);
+  const addItemsDeduped = useCallback((newItems: JobDoorItem[]) => {
     if (newItems.length === 0) return;
     setItems((current) => {
       const seen = new Set(current.map((it) => it.id));
       const fresh = newItems.filter((it) => !seen.has(it.id));
       return fresh.length ? [...current, ...fresh] : current;
     });
-  };
+  }, []);
+  const addPhotoDeduped = useCallback((photo: JobPhoto) => {
+    setPhotos((current) =>
+      current.some((p) => p.id === photo.id) ? current : [photo, ...current],
+    );
+  }, []);
+
+  const jobRows = useMemo<JobRows>(
+    () => ({
+      saveDoor: doorSaver.save,
+      saveItem: itemSaver.save,
+      addItem: (item) => addItemsDeduped([item]),
+      removeItem: (id) =>
+        setItems((current) => current.filter((it) => it.id !== id)),
+    }),
+    [doorSaver, itemSaver, addItemsDeduped],
+  );
 
   const refetchingRef = useRef(false);
   const lastRefetchRef = useRef(0);
@@ -454,69 +538,28 @@ export function JobDetailClient({
       refetchingRef.current = true;
       lastRefetchRef.current = now;
       try {
-        const supabase = createClient();
-        const [jobRes, doorsRes, photosRes, panelsRes] = await Promise.all([
-          supabase
-            .from("jobs")
-            .select("*")
-            .eq("id", initialJob.id)
-            .maybeSingle(),
-          supabase
-            .from("job_doors")
-            .select("*")
-            .eq("job_id", initialJob.id)
-            .order("floor", { ascending: true, nullsFirst: false })
-            .order("position", { ascending: true })
-            .order("created_at", { ascending: true }),
-          supabase
-            .from("job_photos")
-            .select("*")
-            .eq("job_id", initialJob.id)
-            .order("created_at", { ascending: false }),
-          supabase
-            .from("job_panels")
-            .select("*")
-            .eq("job_id", initialJob.id)
-            .order("position", { ascending: true })
-            .order("created_at", { ascending: true }),
-        ]);
-        if (jobRes.data) setJob(jobRes.data as Job);
-        if (photosRes.data) setPhotos(photosRes.data as JobPhoto[]);
-        if (panelsRes.data) setPanels(panelsRes.data as JobPanel[]);
-        if (doorsRes.data) {
-          const freshDoors = doorsRes.data as JobDoor[];
-          doorIdsRef.current = new Set(freshDoors.map((d) => d.id));
-          setDoors(freshDoors);
-          const doorIds = freshDoors.map((d) => d.id);
-          const panelIds = ((panelsRes.data ?? []) as JobPanel[]).map(
-            (p) => p.id,
+        const fresh = await fetchJobBundle(createClient(), initialJob.id);
+        if (fresh.job) setJob(fresh.job);
+        if (!fresh.photos.error) setPhotos(fresh.photos.data);
+        if (!fresh.panels.error) setPanels(fresh.panels.data);
+        if (!fresh.panelDoors.error) setPanelDoors(fresh.panelDoors.data);
+        if (!fresh.panelPhotos.error) setPanelPhotos(fresh.panelPhotos.data);
+        if (!fresh.siteMaps.error) setExtraSiteMaps(fresh.siteMaps.data);
+        if (!fresh.itemPhotos.error) setItemPhotos(fresh.itemPhotos.data);
+        if (!fresh.doors.error && !fresh.items.error) {
+          doorIdsRef.current = new Set(fresh.doors.data.map((d) => d.id));
+          setDoors((current) =>
+            keepRowsBeingSaved(current, fresh.doors.data, doorSaver.isSaving),
           );
-          const [itemsRes, panelDoorsRes] = await Promise.all([
-            doorIds.length === 0
-              ? Promise.resolve({ data: [] as JobDoorItem[] })
-              : supabase
-                  .from("job_door_items")
-                  .select("*")
-                  .in("door_id", doorIds)
-                  .order("position", { ascending: true })
-                  .order("created_at", { ascending: true }),
-            panelIds.length === 0
-              ? Promise.resolve({ data: [] as JobPanelDoor[] })
-              : supabase
-                  .from("job_panel_doors")
-                  .select("*")
-                  .in("panel_id", panelIds),
-          ]);
-          if (itemsRes.data) setItems(itemsRes.data as JobDoorItem[]);
-          if (panelDoorsRes.data) {
-            setPanelDoors(panelDoorsRes.data as JobPanelDoor[]);
-          }
+          setItems((current) =>
+            keepRowsBeingSaved(current, fresh.items.data, itemSaver.isSaving),
+          );
         }
       } finally {
         refetchingRef.current = false;
       }
     },
-    [initialJob.id],
+    [initialJob.id, doorSaver, itemSaver],
   );
 
   useEffect(() => {
@@ -567,6 +610,7 @@ export function JobDetailClient({
             );
           } else if (payload.eventType === "UPDATE") {
             const next = payload.new as JobDoor;
+            if (doorSaver.isSaving(next.id)) return;
             setDoors((current) =>
               current.map((d) => (d.id === next.id ? next : d)),
             );
@@ -598,6 +642,7 @@ export function JobDetailClient({
           } else if (payload.eventType === "UPDATE") {
             const next = payload.new as JobDoorItem;
             if (!doorIdsRef.current.has(next.door_id)) return;
+            if (itemSaver.isSaving(next.id)) return;
             setItems((current) =>
               current.map((it) => (it.id === next.id ? next : it)),
             );
@@ -641,7 +686,7 @@ export function JobDetailClient({
       window.removeEventListener(PULL_REFRESH_EVENT, onPullRefresh);
       void supabase.removeChannel(channel);
     };
-  }, [initialJob.id, refetchLive]);
+  }, [initialJob.id, refetchLive, doorSaver, itemSaver]);
 
   const [headerDraft, setHeaderDraft] = useState({
     name: initialJob.name,
@@ -817,6 +862,30 @@ export function JobDetailClient({
     return map;
   }, [items]);
 
+  const photosByDoor = useMemo(() => {
+    const map = new Map<string, JobPhoto[]>();
+    for (const p of photos) {
+      if (!p.door_id) continue;
+      const list = map.get(p.door_id);
+      if (list) list.push(p);
+      else map.set(p.door_id, [p]);
+    }
+    return map;
+  }, [photos]);
+
+  const itemPhotosByDoor = useMemo(() => {
+    const doorByItem = new Map(items.map((it) => [it.id, it.door_id]));
+    const map = new Map<string, JobDoorItemPhoto[]>();
+    for (const p of itemPhotos) {
+      const doorId = doorByItem.get(p.item_id);
+      if (!doorId) continue;
+      const list = map.get(doorId);
+      if (list) list.push(p);
+      else map.set(doorId, [p]);
+    }
+    return map;
+  }, [items, itemPhotos]);
+
   const completionStats = useMemo(() => {
     const total = items.length;
     const done = items.filter((it) => it.completed_at).length;
@@ -891,7 +960,7 @@ export function JobDetailClient({
         addItemsDeduped(itemRows as JobDoorItem[]);
       }
       if (photoRows) {
-        setPhotos((current) => [...(photoRows as JobPhoto[]), ...current]);
+        for (const photo of photoRows as JobPhoto[]) addPhotoDeduped(photo);
       }
       if (itemPhotoRows) {
         setItemPhotos((current) => [
@@ -1047,10 +1116,16 @@ export function JobDetailClient({
   }
 
   async function persistDoorOrder(reordered: JobDoor[]) {
+    const previous = new Map(doors.map((d) => [d.id, d.position]));
+    const moved = reordered.filter((d) => previous.get(d.id) !== d.position);
+    if (moved.length === 0) return;
     await withTrack(saveTracker, async () => {
       const supabase = createClient();
-      const updates = reordered.map((d, idx) =>
-        supabase.from("job_doors").update({ position: idx }).eq("id", d.id),
+      const updates = moved.map((d) =>
+        supabase
+          .from("job_doors")
+          .update({ position: d.position })
+          .eq("id", d.id),
       );
       const results = await Promise.all(updates);
       const firstError = results.find((r) => r.error);
@@ -1065,69 +1140,41 @@ export function JobDetailClient({
     names: string[],
   ): Promise<boolean> {
     if (names.length === 0) return true;
-    const supabase = createClient();
-    const existingForPanel = panelDoors.filter(
-      (pd) => pd.panel_id === panelId,
-    ).length;
-    const baseDoorPosition = doors.length;
-    let ok = true;
-    await withTrack(saveTracker, async () => {
-      const template_id =
-        selectedTemplate.id === HUGS_TEMPLATE_ID ? null : selectedTemplate.id;
-      for (let i = 0; i < names.length; i++) {
-        const { data: door, error: doorError } = await supabase
-          .from("job_doors")
-          .insert({
-            job_id: job.id,
-            name: names[i],
-            position: baseDoorPosition + i,
-            template_id,
-          })
-          .select("*")
-          .single();
-        if (doorError || !door) {
-          alert(doorError?.message ?? "Couldn't create door.");
-          ok = false;
-          return;
-        }
-        const itemRows = selectedTemplate.items.map((n, idx) => ({
-          door_id: door.id,
-          name: n,
-          position: idx,
-        }));
-        const { data: insertedItems } = await supabase
-          .from("job_door_items")
-          .insert(itemRows)
-          .select("*");
-        const linkPosition = existingForPanel + i;
-        const { error: linkError } = await supabase
-          .from("job_panel_doors")
-          .insert({
+    const linkBase = panelDoors.filter((pd) => pd.panel_id === panelId).length;
+    return withTrack(saveTracker, async () => {
+      const supabase = createClient();
+      const created = await createDoors(supabase, {
+        jobId: job.id,
+        names,
+        floor: null,
+        startPosition: doors.length,
+        template: selectedTemplate,
+      });
+      if (created.error) alert(created.error);
+      if (created.doors.length === 0) return false;
+      for (const door of created.doors) addDoorDeduped(door);
+      addItemsDeduped(created.items);
+
+      const { data: links, error: linkError } = await supabase
+        .from("job_panel_doors")
+        .insert(
+          created.doors.map((door, idx) => ({
             panel_id: panelId,
             door_id: door.id,
-            position: linkPosition,
-          });
-        if (linkError) {
-          alert(linkError.message);
-          ok = false;
-          return;
-        }
-        addDoorDeduped(door as JobDoor);
-        if (insertedItems) {
-          addItemsDeduped(insertedItems as JobDoorItem[]);
-        }
-        setPanelDoors((current) => [
-          ...current,
-          {
-            panel_id: panelId,
-            door_id: (door as JobDoor).id,
-            position: linkPosition,
-            created_at: new Date().toISOString(),
-          },
-        ]);
+            position: linkBase + idx,
+          })),
+        )
+        .select("*");
+      if (linkError) {
+        alert(linkError.message);
+        return false;
       }
+      setPanelDoors((current) => [
+        ...current,
+        ...((links ?? []) as JobPanelDoor[]),
+      ]);
+      return !created.error;
     });
-    return ok;
   }
 
   function onDragEnd(event: DragEndEvent) {
@@ -1152,6 +1199,79 @@ export function JobDetailClient({
     void persistDoorOrder(sorted);
   }
 
+  const onDoorDelete = useStableCallback((id: string) => {
+    const door = doors.find((d) => d.id === id);
+    const doorItems = items.filter((it) => it.door_id === id);
+    const doorItemIds = new Set(doorItems.map((it) => it.id));
+    if (door) {
+      setLastDeletedDoor({
+        label: door.name,
+        payload: {
+          jobId: job.id,
+          door: {
+            name: door.name,
+            notes: door.notes,
+            floor: door.floor,
+            position: door.position,
+            tested_at: door.tested_at,
+            template_id: door.template_id,
+          },
+          items: doorItems.map((it) => ({
+            originalId: it.id,
+            name: it.name,
+            note: it.note,
+            ip_address: it.ip_address,
+            mac_address: it.mac_address,
+            photo_storage_path: it.photo_storage_path,
+            photo_uploaded_at: it.photo_uploaded_at,
+            completed_at: it.completed_at,
+            position: it.position,
+          })),
+          itemPhotos: itemPhotos
+            .filter((p) => doorItemIds.has(p.item_id))
+            .map((p) => ({
+              originalItemId: p.item_id,
+              storage_path: p.storage_path,
+              caption: p.caption,
+              position: p.position,
+            })),
+          jobPhotos: photos
+            .filter((p) => p.door_id === id)
+            .map((p) => ({
+              storage_path: p.storage_path,
+              caption: p.caption,
+            })),
+          panelIds: panelDoors
+            .filter((pd) => pd.door_id === id)
+            .map((pd) => pd.panel_id),
+        },
+      });
+    }
+    setDoors((current) => current.filter((d) => d.id !== id));
+    setItems((current) => current.filter((it) => it.door_id !== id));
+    setPhotos((current) => current.filter((p) => p.door_id !== id));
+    setItemPhotos((current) =>
+      current.filter((p) => !doorItemIds.has(p.item_id)),
+    );
+    setPanelDoors((current) => current.filter((pd) => pd.door_id !== id));
+  });
+  const removePhoto = useCallback(
+    (id: string) =>
+      setPhotos((current) => current.filter((p) => p.id !== id)),
+    [],
+  );
+  const addItemPhoto = useCallback(
+    (photo: JobDoorItemPhoto) =>
+      setItemPhotos((current) => [...current, photo]),
+    [],
+  );
+  const removeItemPhoto = useCallback(
+    (id: string) =>
+      setItemPhotos((current) => current.filter((p) => p.id !== id)),
+    [],
+  );
+  const clearNewDoor = useCallback(() => setNewDoorId(null), []);
+
   const photoViewer = useMemo<PhotoViewerContextValue>(
     () => ({
       open: (src, label) => setViewerPhoto({ src, label: label ?? null }),
@@ -1162,9 +1282,10 @@ export function JobDetailClient({
   return (
     <SaveTrackerContext.Provider value={saveTracker}>
     <PhotoViewerContext.Provider value={photoViewer}>
+    <JobRowsContext.Provider value={jobRows}>
     <main className="mx-auto w-full max-w-md flex-1 space-y-3 px-4 pb-32 pt-4">
       {lastDeletedDoor && (
-        <div className="sticky top-14 z-40 -mx-4 mb-2 flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 shadow-sm dark:border-amber-900/50 dark:bg-amber-950/60">
+        <div className="sticky top-[calc(3.5rem+env(safe-area-inset-top))] z-40 -mx-4 mb-2 flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 shadow-sm dark:border-amber-900/50 dark:bg-amber-950/60">
           <svg
             className="h-4 w-4 flex-shrink-0 text-amber-700 dark:text-amber-400"
             viewBox="0 0 24 24"
@@ -1288,19 +1409,13 @@ export function JobDetailClient({
                 onMoveSection={moveGearToFloor}
                 onDeleteSection={requestDeleteGearBucket}
                 confirmingDeleteSection={confirmingGearBucketId === bucket.id}
-                onItemsChange={(next) => {
-                  setItems((current) => [
-                    ...current.filter((it) => it.door_id !== bucket.id),
-                    ...next,
-                  ]);
-                }}
               />
             </CollapsibleSection>
           );
         };
 
         const headerControls = (
-          <div className="flex items-center gap-1">
+          <div className="flex w-full flex-wrap items-center gap-1">
             {doors.length >= 2 && (
               <button
                 type="button"
@@ -1338,97 +1453,21 @@ export function JobDetailClient({
         const renderDoor = (door: JobDoor) => (
           <SortableDoorCard
             key={door.id}
-            job={job}
+            jobId={job.id}
             door={door}
             floorOptions={floorOptions}
-            items={itemsByDoor.get(door.id) ?? []}
+            items={itemsByDoor.get(door.id) ?? NO_ROWS}
             supabaseUrl={supabaseUrl}
-            jobPhotos={photos.filter((p) => p.door_id === door.id)}
-            itemPhotos={itemPhotos}
+            jobPhotos={photosByDoor.get(door.id) ?? NO_ROWS}
+            itemPhotos={itemPhotosByDoor.get(door.id) ?? NO_ROWS}
             templates={allTemplates}
-            onDoorUpdate={(updated) =>
-              setDoors((current) =>
-                current.map((d) => (d.id === updated.id ? updated : d)),
-              )
-            }
-            onDoorDelete={(id) => {
-              const deletedDoor = doors.find((d) => d.id === id);
-              const deletedItems = items.filter((it) => it.door_id === id);
-              const doorItemIds = deletedItems.map((it) => it.id);
-              const deletedItemPhotos = itemPhotos.filter((p) =>
-                doorItemIds.includes(p.item_id),
-              );
-              const deletedJobPhotos = photos.filter((p) => p.door_id === id);
-              const deletedPanelIds = panelDoors
-                .filter((pd) => pd.door_id === id)
-                .map((pd) => pd.panel_id);
-              if (deletedDoor) {
-                setLastDeletedDoor({
-                  label: deletedDoor.name,
-                  payload: {
-                    jobId: job.id,
-                    door: {
-                      name: deletedDoor.name,
-                      notes: deletedDoor.notes,
-                      floor: deletedDoor.floor,
-                      position: deletedDoor.position,
-                      tested_at: deletedDoor.tested_at,
-                    },
-                    items: deletedItems.map((it) => ({
-                      originalId: it.id,
-                      name: it.name,
-                      note: it.note,
-                      photo_storage_path: it.photo_storage_path,
-                      photo_uploaded_at: it.photo_uploaded_at,
-                      completed_at: it.completed_at,
-                      position: it.position,
-                    })),
-                    itemPhotos: deletedItemPhotos.map((p) => ({
-                      originalItemId: p.item_id,
-                      storage_path: p.storage_path,
-                      caption: p.caption,
-                      position: p.position,
-                    })),
-                    jobPhotos: deletedJobPhotos.map((p) => ({
-                      storage_path: p.storage_path,
-                      caption: p.caption,
-                    })),
-                    panelIds: deletedPanelIds,
-                  },
-                });
-              }
-              setDoors((current) => current.filter((d) => d.id !== id));
-              setItems((current) =>
-                current.filter((it) => it.door_id !== id),
-              );
-              setPhotos((current) => current.filter((p) => p.door_id !== id));
-              setItemPhotos((current) =>
-                current.filter((p) => !doorItemIds.includes(p.item_id)),
-              );
-              setPanelDoors((current) =>
-                current.filter((pd) => pd.door_id !== id),
-              );
-            }}
-            onItemsChange={(doorId, next) => {
-              setItems((current) => [
-                ...current.filter((it) => it.door_id !== doorId),
-                ...next,
-              ]);
-            }}
-            onPhotoAdded={(photo) =>
-              setPhotos((current) => [photo, ...current])
-            }
-            onPhotoDeleted={(id) =>
-              setPhotos((current) => current.filter((p) => p.id !== id))
-            }
-            onItemPhotoAdded={(photo) =>
-              setItemPhotos((current) => [...current, photo])
-            }
-            onItemPhotoDeleted={(id) =>
-              setItemPhotos((current) => current.filter((p) => p.id !== id))
-            }
+            onDoorDelete={onDoorDelete}
+            onPhotoAdded={addPhotoDeduped}
+            onPhotoDeleted={removePhoto}
+            onItemPhotoAdded={addItemPhoto}
+            onItemPhotoDeleted={removeItemPhoto}
             isNewlyAdded={door.id === newDoorId}
-            onFocusedNewlyAdded={() => setNewDoorId(null)}
+            onFocusedNewlyAdded={clearNewDoor}
           />
         );
 
@@ -1472,6 +1511,7 @@ export function JobDetailClient({
                 defaultOpen
                 storageKey={`hd:job:${initialJob.id}:doors`}
                 rightHeader={headerControls}
+                stackHeader
               >
                 {errorBanners}
                 {regularDoors.length === 0 ? (
@@ -1506,7 +1546,7 @@ export function JobDetailClient({
 
         return (
           <>
-            <div className="flex items-center justify-between gap-2 rounded-2xl border border-neutral-200 bg-white px-4 py-3 dark:border-neutral-800 dark:bg-neutral-900">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-neutral-200 bg-white px-4 py-3 dark:border-neutral-800 dark:bg-neutral-900">
               <span className="text-sm font-semibold uppercase tracking-wide text-neutral-600 dark:text-neutral-300">
                 Doors ({regularDoors.length})
               </span>
@@ -1757,7 +1797,7 @@ export function JobDetailClient({
           doorId={null}
           photos={photos.filter((p) => !p.door_id)}
           supabaseUrl={supabaseUrl}
-          onAdded={(photo) => setPhotos((current) => [photo, ...current])}
+          onAdded={addPhotoDeduped}
           onDeleted={(id) =>
             setPhotos((current) => current.filter((p) => p.id !== id))
           }
@@ -1945,6 +1985,7 @@ export function JobDetailClient({
         />
       )}
     </main>
+    </JobRowsContext.Provider>
     </PhotoViewerContext.Provider>
     </SaveTrackerContext.Provider>
   );
@@ -2149,42 +2190,18 @@ function CollapsibleSection({
   defaultOpen = false,
   storageKey,
   rightHeader,
+  stackHeader = false,
   children,
 }: {
   title: string;
   defaultOpen?: boolean;
   storageKey?: string;
   rightHeader?: React.ReactNode;
+  // Gives a wide rightHeader its own line.
+  stackHeader?: boolean;
   children: React.ReactNode;
 }) {
-  const [open, setOpen] = useState(defaultOpen);
-  // Read once from localStorage when the storageKey first appears on the
-  // client. In-render setState is allowed once-per-mount via the sentinel.
-  const [syncedKey, setSyncedKey] = useState<string | null | undefined>(
-    undefined,
-  );
-  if (typeof window !== "undefined" && syncedKey !== (storageKey ?? null)) {
-    setSyncedKey(storageKey ?? null);
-    if (storageKey) {
-      try {
-        const stored = localStorage.getItem(storageKey);
-        if (stored !== null) setOpen(stored === "true");
-      } catch {
-        // localStorage unavailable (private mode etc) — keep defaultOpen.
-      }
-    }
-  }
-  function toggle() {
-    const next = !open;
-    setOpen(next);
-    if (storageKey && typeof window !== "undefined") {
-      try {
-        localStorage.setItem(storageKey, String(next));
-      } catch {
-        // Ignore — best-effort persistence.
-      }
-    }
-  }
+  const [open, setOpen] = useStoredBoolean(storageKey, defaultOpen);
   return (
     // No overflow-hidden here: it clipped dropdowns that open from
     // the header (template picker, floor rename). The toggle button
@@ -2196,10 +2213,15 @@ function CollapsibleSection({
           inside another <button> is invalid HTML and breaks clicks
           on the inner controls in most browsers. The toggle is now
           a sibling of rightHeader instead of its parent. */}
-      <div className="flex w-full items-center justify-between gap-2 px-4 py-3">
+      <div
+        className={
+          "flex w-full items-center justify-between gap-2 px-4 py-3" +
+          (stackHeader ? " flex-wrap" : "")
+        }
+      >
         <button
           type="button"
-          onClick={toggle}
+          onClick={() => setOpen(!open)}
           className="-mx-2 flex flex-1 items-center gap-2 rounded px-2 py-1 text-left active:bg-neutral-100 dark:active:bg-neutral-800"
           aria-expanded={open}
         >
@@ -2221,7 +2243,15 @@ function CollapsibleSection({
             {title}
           </span>
         </button>
-        {rightHeader && <div className="flex-shrink-0">{rightHeader}</div>}
+        {rightHeader && (
+          <div
+            className={
+              "flex-shrink-0" + (stackHeader ? " w-full" : "")
+            }
+          >
+            {rightHeader}
+          </div>
+        )}
       </div>
       {open && <div className="space-y-3 px-4 pb-4">{children}</div>}
     </section>
@@ -2296,54 +2326,27 @@ function AddDoorMenu({
   const [floorDraft, setFloorDraft] = useState("");
   const [pending, setPending] = useState(false);
 
-  async function createOne(
-    name: string,
-    position: number,
-    focus: boolean,
-  ): Promise<boolean> {
-    return withTrack(tracker, async () => {
-      const supabase = createClient();
-      const floor = floorDraft.trim() || null;
-      // HUGS is hardcoded — its id ("hugs") isn't a uuid, so don't
-      // try to write it into the foreign key column.
-      const template_id =
-        template.id === HUGS_TEMPLATE_ID ? null : template.id;
-      const { data: door, error } = await supabase
-        .from("job_doors")
-        .insert({ job_id: jobId, name, position, floor, template_id })
-        .select("*")
-        .single();
-      if (error || !door) {
-        alert(error?.message ?? "Couldn't add door.");
-        return false;
-      }
-      const itemRows = template.items.map((n, idx) => ({
-        door_id: door.id,
-        name: n,
-        position: idx,
-      }));
-      const { data: insertedItems, error: itemsError } = await supabase
-        .from("job_door_items")
-        .insert(itemRows)
-        .select("*");
-      if (itemsError) {
-        alert(`Door added, but items failed: ${itemsError.message}`);
-        onAdded(door as JobDoor, [], { focus });
-      } else {
-        onAdded(
-          door as JobDoor,
-          (insertedItems ?? []) as JobDoorItem[],
-          { focus },
-        );
-      }
-      return true;
-    });
-  }
-
-  async function addSingle() {
+  async function create(names: string[], focus: boolean): Promise<boolean> {
     setPending(true);
-    await createOne("", existingCount, true);
+    const result = await withTrack(tracker, () =>
+      createDoors(createClient(), {
+        jobId,
+        names,
+        floor: floorDraft.trim() || null,
+        startPosition: existingCount,
+        template,
+      }),
+    );
     setPending(false);
+    for (const door of result.doors) {
+      onAdded(
+        door,
+        result.items.filter((it) => it.door_id === door.id),
+        { focus },
+      );
+    }
+    if (result.error) alert(result.error);
+    return result.doors.length > 0;
   }
 
   async function addBulk() {
@@ -2351,13 +2354,8 @@ function AddDoorMenu({
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    if (names.length === 0) return;
-    setPending(true);
-    for (let i = 0; i < names.length; i++) {
-      const ok = await createOne(names[i], existingCount + i, false);
-      if (!ok) break;
-    }
-    setPending(false);
+    if (names.length === 0 || pending) return;
+    if (!(await create(names, false))) return;
     setBulkText("");
     setBulkOpen(false);
   }
@@ -2366,7 +2364,7 @@ function AddDoorMenu({
   // applies to every door added afterwards. Distinct id so the
   // browser stops grouping it with the AddDoorMenu in other doors.
   const floorInput = (
-    <div className="w-24">
+    <div className="min-w-12 flex-1">
       <Combobox
         value={floorDraft}
         onChange={setFloorDraft}
@@ -2438,7 +2436,7 @@ function AddDoorMenu({
   }
 
   return (
-    <div className="flex items-center gap-1">
+    <div className="flex min-w-44 flex-1 items-center gap-1">
       {floorInput}
       <button
         type="button"
@@ -2451,9 +2449,9 @@ function AddDoorMenu({
       </button>
       <button
         type="button"
-        onClick={addSingle}
+        onClick={() => void create([""], true)}
         disabled={pending}
-        className="h-9 rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white transition active:scale-95 disabled:opacity-60 dark:bg-neutral-100 dark:text-neutral-900"
+        className="h-9 whitespace-nowrap rounded-lg bg-neutral-900 px-3 text-xs font-medium text-white transition active:scale-95 disabled:opacity-60 dark:bg-neutral-100 dark:text-neutral-900"
       >
         {pending ? "Adding…" : "+ Door"}
       </button>
@@ -2900,7 +2898,7 @@ function TemplateItemList({
 }
 
 type DoorCardProps = {
-  job: Job;
+  jobId: string;
   door: JobDoor;
   // Floors already in use on this job, so moving a door to an existing
   // floor is a tap instead of retyping it exactly.
@@ -2910,9 +2908,7 @@ type DoorCardProps = {
   jobPhotos: JobPhoto[];
   itemPhotos: JobDoorItemPhoto[];
   templates: DoorTemplate[];
-  onDoorUpdate: (door: JobDoor) => void;
   onDoorDelete: (id: string) => void;
-  onItemsChange: (doorId: string, next: JobDoorItem[]) => void;
   onPhotoAdded: (photo: JobPhoto) => void;
   onPhotoDeleted: (id: string) => void;
   onItemPhotoAdded: (photo: JobDoorItemPhoto) => void;
@@ -2942,31 +2938,33 @@ function SortableDoorCard(props: DoorCardProps) {
     <li ref={setNodeRef} style={style}>
       <DoorCard
         {...props}
-        dragHandle={
-          <button
-            type="button"
-            aria-label={`Drag to reorder ${props.door.name}`}
-            className="flex h-10 w-8 flex-shrink-0 cursor-grab touch-none items-center justify-center rounded text-neutral-400 active:cursor-grabbing active:bg-neutral-200 dark:text-neutral-500 dark:active:bg-neutral-800"
-            {...attributes}
-            {...listeners}
-          >
-            <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4">
-              <circle cx="9" cy="6" r="1.6" />
-              <circle cx="15" cy="6" r="1.6" />
-              <circle cx="9" cy="12" r="1.6" />
-              <circle cx="15" cy="12" r="1.6" />
-              <circle cx="9" cy="18" r="1.6" />
-              <circle cx="15" cy="18" r="1.6" />
-            </svg>
-          </button>
-        }
+        dragAttributes={attributes}
+        dragListeners={listeners}
       />
     </li>
   );
 }
 
-function DoorCard({
-  job,
+// Lists arrive as fresh arrays whenever any door changes, so compare
+// their rows. Everything else is either stable or a real change.
+function sameDoorCard(prev: DoorCardInnerProps, next: DoorCardInnerProps) {
+  return (Object.keys(next) as (keyof DoorCardInnerProps)[]).every((key) => {
+    const a = prev[key];
+    const b = next[key];
+    if (Array.isArray(a) && Array.isArray(b)) {
+      return a.length === b.length && a.every((row, i) => row === b[i]);
+    }
+    return Object.is(a, b);
+  });
+}
+
+type DoorCardInnerProps = DoorCardProps & {
+  dragAttributes: ReturnType<typeof useSortable>["attributes"];
+  dragListeners: ReturnType<typeof useSortable>["listeners"];
+};
+
+const DoorCard = memo(function DoorCard({
+  jobId,
   door,
   floorOptions,
   items,
@@ -2974,19 +2972,24 @@ function DoorCard({
   jobPhotos,
   itemPhotos,
   templates,
-  onDoorUpdate,
   onDoorDelete,
-  onItemsChange,
   onPhotoAdded,
   onPhotoDeleted,
   onItemPhotoAdded,
   onItemPhotoDeleted,
   isNewlyAdded,
   onFocusedNewlyAdded,
-  dragHandle,
-}: DoorCardProps & { dragHandle?: React.ReactNode }) {
-  const expandKey = `hd:job:${job.id}:door:${door.id}`;
-  const [expanded, setExpanded] = useState(!!isNewlyAdded);
+  dragAttributes,
+  dragListeners,
+}: DoorCardInnerProps) {
+  const { saveDoor, addItem: addItemRow, removeItem } = useJobRows();
+  // A new door opens expanded and stays that way after the marker that
+  // flagged it as new is cleared.
+  const [startedNew] = useState(!!isNewlyAdded);
+  const [expanded, setExpanded] = useStoredBoolean(
+    `hd:job:${jobId}:door:${door.id}`,
+    startedNew,
+  );
   const rootRef = useRef<HTMLDivElement>(null);
   const nameInputRef = useRef<HTMLInputElement>(null);
 
@@ -3007,27 +3010,6 @@ function DoorCard({
     }, 80);
     return () => window.clearTimeout(t);
   }, [isNewlyAdded, onFocusedNewlyAdded]);
-  const [expandSynced, setExpandSynced] = useState(false);
-  if (typeof window !== "undefined" && !expandSynced) {
-    setExpandSynced(true);
-    try {
-      const stored = localStorage.getItem(expandKey);
-      if (stored !== null) setExpanded(stored === "true");
-    } catch {
-      // localStorage unavailable — keep default.
-    }
-  }
-  function toggleExpanded() {
-    const next = !expanded;
-    setExpanded(next);
-    if (typeof window !== "undefined") {
-      try {
-        localStorage.setItem(expandKey, String(next));
-      } catch {
-        // Ignore — best-effort persistence.
-      }
-    }
-  }
 
   const [nameDraft, setNameDraft] = useState(door.name);
   const [notesDraft, setNotesDraft] = useState(door.notes ?? "");
@@ -3047,32 +3029,8 @@ function DoorCard({
   }
   const tracker = useContext(SaveTrackerContext);
 
-  async function commitField(patch: Partial<JobDoor>) {
-    // maybeSingle (not single) so a missing row doesn't reject with
-    // PostgREST's "JSON object requested, multiple (or no) rows
-    // returned" — the user reported seeing that raw error when
-    // saving a door name. If the row legitimately isn't there (deleted
-    // in another tab, RLS edge case), tell them in plain English.
-    const { data, error } = await withTrack(tracker, async () => {
-      const supabase = createClient();
-      return supabase
-        .from("job_doors")
-        .update(patch)
-        .eq("id", door.id)
-        .select("*")
-        .maybeSingle();
-    });
-    if (error) {
-      alert(`Couldn't save door: ${error.message}`);
-      return;
-    }
-    if (!data) {
-      alert(
-        "Couldn't save door — it may have been deleted from another tab. Refresh to sync.",
-      );
-      return;
-    }
-    onDoorUpdate(data as JobDoor);
+  function commitField(patch: Partial<JobDoor>) {
+    void saveDoor(door, patch);
   }
 
   const [confirmingDelete, setConfirmingDelete] = useState(false);
@@ -3090,9 +3048,9 @@ function DoorCard({
     onDoorDelete(door.id);
   }
 
-  async function toggleTested() {
+  function toggleTested() {
     const next = door.tested_at ? null : new Date().toISOString();
-    await commitField({ tested_at: next });
+    void saveDoor(door, { tested_at: next }, { optimistic: true });
   }
 
   async function addItem(name: string) {
@@ -3111,7 +3069,7 @@ function DoorCard({
       alert(error?.message ?? "Couldn't add item.");
       return;
     }
-    onItemsChange(door.id, [...items, data as JobDoorItem]);
+    addItemRow(data as JobDoorItem);
   }
 
   const itemSoftDelete = useSoftDelete<JobDoorItem>({
@@ -3143,15 +3101,8 @@ function DoorCard({
       };
       return { ok: true, restored };
     },
-    // Use latest items closure via the parent setter — onItemsChange
-    // replaces the whole list for the door, so we read the current
-    // items via the prop each call.
-    onOptimisticRemove: (id) =>
-      onItemsChange(
-        door.id,
-        items.filter((it) => it.id !== id),
-      ),
-    onRestore: (item) => onItemsChange(door.id, [...items, item]),
+    onOptimisticRemove: removeItem,
+    onRestore: addItemRow,
   });
 
   function requestRemoveItem(id: string) {
@@ -3189,11 +3140,28 @@ function DoorCard({
       style={{ scrollMarginTop: "100px" }}
       className="rounded-xl border border-neutral-200 bg-neutral-50 p-3 dark:border-neutral-800 dark:bg-neutral-950"
     >
-      <div className="flex items-center gap-2">
-        {dragHandle}
+      {/* Progress and Tested sit under the name: sharing one line in
+          this phone-width column left the name about 3 letters. */}
+      <div className="flex flex-wrap items-center gap-x-1 gap-y-1.5">
         <button
           type="button"
-          onClick={toggleExpanded}
+          aria-label={`Drag to reorder ${door.name}`}
+          className="flex h-10 w-8 flex-shrink-0 cursor-grab touch-none items-center justify-center rounded text-neutral-400 active:cursor-grabbing active:bg-neutral-200 dark:text-neutral-500 dark:active:bg-neutral-800"
+          {...dragAttributes}
+          {...dragListeners}
+        >
+          <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4">
+            <circle cx="9" cy="6" r="1.6" />
+            <circle cx="15" cy="6" r="1.6" />
+            <circle cx="9" cy="12" r="1.6" />
+            <circle cx="15" cy="12" r="1.6" />
+            <circle cx="9" cy="18" r="1.6" />
+            <circle cx="15" cy="18" r="1.6" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          onClick={() => setExpanded(!expanded)}
           aria-label={expanded ? "Collapse door" : "Expand door"}
           aria-expanded={expanded}
           className="flex h-10 w-7 flex-shrink-0 items-center justify-center rounded text-neutral-400 active:bg-neutral-200 dark:active:bg-neutral-800"
@@ -3225,7 +3193,7 @@ function DoorCard({
           autoCapitalize="words"
           spellCheck={false}
           enterKeyHint="done"
-          className={inputClass + " flex-1"}
+          className={inputClass + " min-w-0 flex-1"}
           value={nameDraft}
           onChange={(e) => setNameDraft(e.target.value)}
           onBlur={() => {
@@ -3248,59 +3216,61 @@ function DoorCard({
           }}
           placeholder="Door name"
         />
-        {items.length > 0 && (
-          <span
+        <div className="order-last flex w-full items-center justify-end gap-2">
+          {items.length > 0 && (
+            <span
+              className={
+                "rounded-full px-2 py-0.5 text-[10px] font-medium " +
+                (completedCount === items.length
+                  ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400"
+                  : "bg-neutral-200 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400")
+              }
+              aria-label={`${completedCount} of ${items.length} items done`}
+            >
+              {completedCount}/{items.length}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleTested();
+            }}
+            aria-pressed={!!door.tested_at}
+            aria-label={door.tested_at ? "Mark not tested" : "Mark tested"}
+            title={door.tested_at ? "Tested — tap to clear" : "Tap to mark tested"}
             className={
-              "rounded-full px-2 py-0.5 text-[10px] font-medium " +
-              (completedCount === items.length
-                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-400"
-                : "bg-neutral-200 text-neutral-600 dark:bg-neutral-800 dark:text-neutral-400")
-            }
-            aria-label={`${completedCount} of ${items.length} items done`}
-          >
-            {completedCount}/{items.length}
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            void toggleTested();
-          }}
-          aria-pressed={!!door.tested_at}
-          aria-label={door.tested_at ? "Mark not tested" : "Mark tested"}
-          title={door.tested_at ? "Tested — tap to clear" : "Tap to mark tested"}
-          className={
-            "flex h-8 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold uppercase transition " +
-            (door.tested_at
-              ? "border-emerald-300 bg-emerald-100 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
-              : "border-neutral-300 bg-white text-neutral-500 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-400")
-          }
-        >
-          <span
-            className={
-              "flex h-4 w-4 items-center justify-center rounded border " +
+              "flex h-8 items-center gap-1 rounded-full border px-2 text-[10px] font-semibold uppercase transition " +
               (door.tested_at
-                ? "border-emerald-600 bg-emerald-600 text-white"
-                : "border-neutral-400 bg-white dark:border-neutral-500 dark:bg-neutral-900")
+                ? "border-emerald-300 bg-emerald-100 text-emerald-800 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-300"
+                : "border-neutral-300 bg-white text-neutral-500 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-400")
             }
           >
-            {door.tested_at && (
-              <svg
-                className="h-3 w-3"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
-            )}
-          </span>
-          Tested
-        </button>
+            <span
+              className={
+                "flex h-4 w-4 items-center justify-center rounded border " +
+                (door.tested_at
+                  ? "border-emerald-600 bg-emerald-600 text-white"
+                  : "border-neutral-400 bg-white dark:border-neutral-500 dark:bg-neutral-900")
+              }
+            >
+              {door.tested_at && (
+                <svg
+                  className="h-3 w-3"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="20 6 9 17 4 12" />
+                </svg>
+              )}
+            </span>
+            Tested
+          </button>
+        </div>
         {confirmingDelete ? (
           <>
             <button
@@ -3377,7 +3347,7 @@ function DoorCard({
               {items.map((it) => (
                 <DoorItemRow
                   key={it.id}
-                  job={job}
+                  jobId={jobId}
                   door={door}
                   item={it}
                   photos={itemPhotos
@@ -3388,12 +3358,6 @@ function DoorCard({
                         a.created_at.localeCompare(b.created_at),
                     )}
                   supabaseUrl={supabaseUrl}
-                  onUpdate={(updated) =>
-                    onItemsChange(
-                      door.id,
-                      items.map((x) => (x.id === updated.id ? updated : x)),
-                    )
-                  }
                   onRemove={() => requestRemoveItem(it.id)}
                   removeArmed={itemSoftDelete.confirmingId === it.id}
                   onPhotoAdded={onItemPhotoAdded}
@@ -3452,7 +3416,7 @@ function DoorCard({
               Photos
             </h3>
             <JobPhotoSection
-              jobId={job.id}
+              jobId={jobId}
               doorId={door.id}
               photos={jobPhotos}
               supabaseUrl={supabaseUrl}
@@ -3465,17 +3429,16 @@ function DoorCard({
       )}
     </div>
   );
-}
+}, sameDoorCard);
 
 // Lightweight rendering for the synthetic "Miscellaneous" door that
-// holds gateways and other unlabeled standalone equipment. Skipping the full DoorCard (drag handles,
-// photo strips, item-detail rows, etc) keeps opening the section
+// holds gateways and other unlabeled standalone equipment. Skipping the
+// full DoorCard (drag handles, photo strips, item-detail rows) keeps opening the section
 // instant even with dozens of items, and avoids labelling it as a
 // "door" in the UI when it isn't one.
 function MiscellaneousSection({
   door,
   items,
-  onItemsChange,
   floorOptions,
   onMoveSection,
   onDeleteSection,
@@ -3483,7 +3446,6 @@ function MiscellaneousSection({
 }: {
   door: JobDoor;
   items: JobDoorItem[];
-  onItemsChange: (items: JobDoorItem[]) => void;
   // Floors this job already has. The whole section moves at once —
   // everything in one section sits on one floor, so a per-unit floor
   // would be several times the tapping for no gain.
@@ -3493,6 +3455,7 @@ function MiscellaneousSection({
   confirmingDeleteSection: boolean;
 }) {
   const tracker = useContext(SaveTrackerContext);
+  const { saveItem, addItem: addItemRow, removeItem } = useJobRows();
   const [adding, setAdding] = useState(false);
   const [newName, setNewName] = useState("");
 
@@ -3513,38 +3476,9 @@ function MiscellaneousSection({
     [items],
   );
 
-  async function toggleItem(item: JobDoorItem) {
-    const nextCompletedAt = item.completed_at
-      ? null
-      : new Date().toISOString();
-    await patchItem(item.id, { completed_at: nextCompletedAt });
-  }
-
-  // Shared field writer for misc rows — completion toggle, per-unit
-  // label (stored in the unused note column), and MAC address all
-  // funnel through here.
-  async function patchItem(
-    itemId: string,
-    patch: Partial<
-      Pick<JobDoorItem, "completed_at" | "note" | "mac_address">
-    >,
-  ) {
-    const { data, error } = await withTrack(tracker, async () => {
-      const supabase = createClient();
-      return supabase
-        .from("job_door_items")
-        .update(patch)
-        .eq("id", itemId)
-        .select("*")
-        .maybeSingle();
-    });
-    if (error || !data) {
-      alert(error?.message ?? "Couldn't update item — refresh to sync.");
-      return;
-    }
-    onItemsChange(
-      items.map((it) => (it.id === itemId ? (data as JobDoorItem) : it)),
-    );
+  function toggleItem(item: JobDoorItem) {
+    const next = item.completed_at ? null : new Date().toISOString();
+    void saveItem(item, { completed_at: next }, { optimistic: true });
   }
 
   async function addItem(name: string) {
@@ -3563,7 +3497,7 @@ function MiscellaneousSection({
       alert(error?.message ?? "Couldn't add item.");
       return;
     }
-    onItemsChange([...items, data as JobDoorItem]);
+    addItemRow(data as JobDoorItem);
     setNewName("");
     setAdding(false);
   }
@@ -3593,9 +3527,8 @@ function MiscellaneousSection({
       };
       return { ok: true, restored };
     },
-    onOptimisticRemove: (id) =>
-      onItemsChange(items.filter((it) => it.id !== id)),
-    onRestore: (item) => onItemsChange([...items, item]),
+    onOptimisticRemove: removeItem,
+    onRestore: addItemRow,
   });
 
   function requestRemoveItem(itemId: string) {
@@ -3641,9 +3574,9 @@ function MiscellaneousSection({
               key={it.id}
               item={it}
               confirming={itemSoftDelete.confirmingId === it.id}
-              onToggle={() => void toggleItem(it)}
+              onToggle={() => toggleItem(it)}
               onRemove={() => requestRemoveItem(it.id)}
-              onPatch={(patch) => void patchItem(it.id, patch)}
+              onPatch={(patch) => void saveItem(it, patch)}
             />
           ))}
         </ul>
@@ -3932,23 +3865,21 @@ function CustomItemAdd({ onAdd }: { onAdd: (name: string) => void }) {
 }
 
 function DoorItemRow({
-  job,
+  jobId,
   door,
   item,
   photos,
   supabaseUrl,
-  onUpdate,
   onRemove,
   removeArmed,
   onPhotoAdded,
   onPhotoDeleted,
 }: {
-  job: Job;
+  jobId: string;
   door: JobDoor;
   item: JobDoorItem;
   photos: JobDoorItemPhoto[];
   supabaseUrl: string;
-  onUpdate: (item: JobDoorItem) => void;
   onRemove: () => void;
   // First tap arms; second tap actually removes. The parent owns
   // both the arm-state timer and the undo banner — this row just
@@ -3959,6 +3890,7 @@ function DoorItemRow({
 }) {
   const tracker = useContext(SaveTrackerContext);
   const photoViewer = useContext(PhotoViewerContext);
+  const { saveItem } = useJobRows();
   const [noteEditing, setNoteEditing] = useState(false);
   const [noteDraft, setNoteDraft] = useState(item.note ?? "");
   const [syncedNote, setSyncedNote] = useState(item.note ?? "");
@@ -3992,24 +3924,11 @@ function DoorItemRow({
     setSyncedNote(item.note ?? "");
   }
 
-  async function saveNote(next: string | null) {
-    const { data, error } = await withTrack(tracker, async () => {
-      const supabase = createClient();
-      return supabase
-        .from("job_door_items")
-        .update({ note: next })
-        .eq("id", item.id)
-        .select("*")
-        .maybeSingle();
-    });
-    if (error || !data) {
-      alert(error?.message ?? "Couldn't save note — refresh to sync.");
-      return;
-    }
-    onUpdate(data as JobDoorItem);
+  function saveNote(next: string | null) {
+    void saveItem(item, { note: next });
   }
 
-  async function saveNetworkField(
+  function saveNetworkField(
     column: "ip_address" | "mac_address",
     raw: string | null,
   ) {
@@ -4020,20 +3939,7 @@ function DoorItemRow({
       column === "mac_address" && raw && isCompleteMac(raw)
         ? formatMac(raw)
         : raw;
-    const { data, error } = await withTrack(tracker, async () => {
-      const supabase = createClient();
-      return supabase
-        .from("job_door_items")
-        .update({ [column]: next })
-        .eq("id", item.id)
-        .select("*")
-        .maybeSingle();
-    });
-    if (error || !data) {
-      alert(error?.message ?? "Couldn't save — refresh to sync.");
-      return;
-    }
-    onUpdate(data as JobDoorItem);
+    void saveItem(item, { [column]: next });
   }
 
   async function uploadPhotos(files: FileList | File[]) {
@@ -4049,7 +3955,7 @@ function DoorItemRow({
         return uploadDoorItemPhoto({
           supabase,
           file,
-          jobId: job.id,
+          jobId,
           doorId: door.id,
           itemId: item.id,
           nextPosition: photos.length + i,
@@ -4065,23 +3971,9 @@ function DoorItemRow({
     setUploading(false);
   }
 
-
-  async function toggleComplete() {
-    const nextCompletedAt = item.completed_at ? null : new Date().toISOString();
-    const { data, error } = await withTrack(tracker, async () => {
-      const supabase = createClient();
-      return supabase
-        .from("job_door_items")
-        .update({ completed_at: nextCompletedAt })
-        .eq("id", item.id)
-        .select("*")
-        .maybeSingle();
-    });
-    if (error || !data) {
-      alert(error?.message ?? "Couldn't update item — refresh to sync.");
-      return;
-    }
-    onUpdate(data as JobDoorItem);
+  function toggleComplete() {
+    const next = item.completed_at ? null : new Date().toISOString();
+    void saveItem(item, { completed_at: next }, { optimistic: true });
   }
 
   const isDone = !!item.completed_at;
@@ -4248,7 +4140,7 @@ function DoorItemRow({
             value={item.ip_address}
             placeholder="10.0.0.—"
             itemId={item.id}
-            onSave={(v) => void saveNetworkField("ip_address", v)}
+            onSave={(v) => saveNetworkField("ip_address", v)}
           />
           <NetworkField
             label="MAC"
@@ -4257,7 +4149,7 @@ function DoorItemRow({
             // tech what a correct value starts with.
             placeholder="000CCC617…"
             itemId={item.id}
-            onSave={(v) => void saveNetworkField("mac_address", v)}
+            onSave={(v) => saveNetworkField("mac_address", v)}
           />
         </div>
       )}
@@ -4268,7 +4160,7 @@ function DoorItemRow({
             .sort((a, b) => b.created_at.localeCompare(a.created_at))
             .map((p) => publicJobFileUrl(supabaseUrl, p.storage_path))}
           currentMac={item.mac_address}
-          onFound={(mac) => void saveNetworkField("mac_address", mac)}
+          onFound={(mac) => saveNetworkField("mac_address", mac)}
         />
       )}
 
@@ -4292,7 +4184,7 @@ function DoorItemRow({
           onBlur={() => {
             const next = noteDraft.trim() || null;
             setNoteEditing(false);
-            if (next !== item.note) void saveNote(next);
+            if (next !== item.note) saveNote(next);
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter") e.currentTarget.blur();
@@ -4332,7 +4224,7 @@ function DoorItemRow({
                 type="button"
                 onClick={() => {
                   setActionsOpen(false);
-                  void saveNote(null);
+                  saveNote(null);
                 }}
                 className="rounded-full border border-red-300 bg-white px-3 py-1 text-xs font-medium text-red-600 dark:border-red-900 dark:bg-neutral-900 dark:text-red-400"
               >
@@ -5916,13 +5808,7 @@ function NetlistPrintSheet({
   const [exportedAt, setExportedAt] = useState("");
 
   useEffect(() => {
-    const dateStr = new Date()
-      .toLocaleDateString(undefined, {
-        year: "numeric",
-        month: "short",
-        day: "numeric",
-      })
-      .replace(/,/g, "");
+    const dateStr = exportDateLabel();
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setExportedAt(dateStr);
 
