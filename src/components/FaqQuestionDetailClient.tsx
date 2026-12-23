@@ -2,6 +2,7 @@
 
 import { useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
+import { LocalDate } from "@/components/LocalDate";
 import { createClient } from "@/lib/supabase/client";
 import { publicFaqPhotoUrl } from "@/lib/faq-photos";
 import {
@@ -126,7 +127,7 @@ export function FaqQuestionDetailClient({
               {firstNameFromEmail(question.created_by_email)}
             </p>
             <p className="text-[10px] text-neutral-400">
-              {new Date(question.created_at).toLocaleString()}
+              <LocalDate iso={question.created_at} format="date-time" />
             </p>
           </div>
         </div>
@@ -278,7 +279,7 @@ function AnswerRow({
             )}
           </p>
           <p className="text-[10px] text-neutral-400">
-            {new Date(answer.created_at).toLocaleString()}
+            <LocalDate iso={answer.created_at} format="date-time" />
           </p>
         </div>
         <svg

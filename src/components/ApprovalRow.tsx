@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { LocalDate } from "@/components/LocalDate";
 import { createClient } from "@/lib/supabase/client";
 import { deleteUserAccount } from "@/app/admin/approvals/actions";
 
@@ -65,10 +66,10 @@ export function ApprovalRow({ approval }: { approval: Approval }) {
   const isPendingState = !isApproved && !isDenied;
 
   const statusLabel = isApproved
-    ? `Approved ${formatDate(approval.approved_at!)}`
+    ? <>Approved <LocalDate iso={approval.approved_at!} format="date-time" /></>
     : isDenied
-      ? `Denied ${formatDate(approval.denied_at!)}`
-      : `Signed up ${formatDate(approval.created_at)}`;
+      ? <>Denied <LocalDate iso={approval.denied_at!} format="date-time" /></>
+      : <>Signed up <LocalDate iso={approval.created_at} format="date-time" /></>;
 
   const statusColor = isApproved
     ? "text-emerald-600 dark:text-emerald-400"
@@ -163,16 +164,4 @@ export function ApprovalRow({ approval }: { approval: Approval }) {
       )}
     </li>
   );
-}
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return "";
-  return date.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    year: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 }

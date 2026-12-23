@@ -1,7 +1,9 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
+import { ExportDate, LocalDate } from "@/components/LocalDate";
+import { useExportTitle } from "@/lib/use-export-title";
 import { publicJobFileUrl, type JobPhoto } from "@/lib/job-photos";
 import {
   compareCanonicalItems,
@@ -26,39 +28,9 @@ export function JobPrintView({
 }) {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
 
-  // Export date is stamped once on mount (not during render — that
-  // trips the react-hooks purity lint and would also change on every
-  // re-render). Drives both the visible header and the filename.
-  const [exportedAt, setExportedAt] = useState("");
-
-  // The browser's "Save as PDF" defaults its filename to document.title.
-  // Set it to the job name + export date (sanitized for filesystem-
-  // friendliness) so the saved file lands as
-  // "Acme HQ (1234) - Jan 5 2026.pdf" instead of "localhost-3000.pdf".
-  useEffect(() => {
-    const now = new Date();
-    // "Jan 5, 2026" style, but comma-free so it's filename-safe.
-    const dateStr = now
-      .toLocaleDateString(undefined, {
-        year: "numeric",
-        month: "short",
-        day: "numeric",
-      })
-      .replace(/,/g, "");
-    // Capturing the mount-time export date is a legit external sync,
-    // not a cascading-render smell.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setExportedAt(dateStr);
-
-    const prior = document.title;
-    const safeName =
-      job.name.replace(/[\\/:*?"<>|]+/g, "-").trim() || "Job report";
-    const numberPart = job.number ? ` (${job.number})` : "";
-    document.title = `${safeName}${numberPart} - ${dateStr}`;
-    return () => {
-      document.title = prior;
-    };
-  }, [job.name, job.number]);
+  useExportTitle(
+    `${job.name.trim() || "Job report"}${job.number ? ` (${job.number})` : ""}`,
+  );
 
   // Default the map toggle on only when the job actually has one
   // uploaded — otherwise the checkbox is a no-op.
@@ -237,14 +209,12 @@ export function JobPrintView({
               </span>
             )}
             <span className="text-neutral-500">
-              {new Date(job.created_at).toLocaleDateString()} →{" "}
-              {new Date(job.updated_at).toLocaleDateString()}
+              <LocalDate iso={job.created_at} /> →{" "}
+              <LocalDate iso={job.updated_at} />
             </span>
-            {exportedAt && (
-              <span className="text-neutral-500">
-                <span className="font-semibold">Exported:</span> {exportedAt}
-              </span>
-            )}
+            <span className="text-neutral-500">
+              <span className="font-semibold">Exported:</span> <ExportDate />
+            </span>
           </div>
           {job.notes && (
             <p className="mt-1 whitespace-pre-wrap text-[11px]">

@@ -150,7 +150,6 @@ function JobCard({ job }: { job: Job }) {
         {job.completed_at && (
           <span
             className="absolute bottom-2 right-3 inline-flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-400"
-            title={`Completed ${new Date(job.completed_at).toLocaleString()}`}
           >
             <svg
               className="h-3 w-3"

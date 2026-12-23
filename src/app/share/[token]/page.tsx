@@ -1,16 +1,21 @@
 import { notFound } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import {
+  fetchDoors,
+  fetchItemPhotos,
+  fetchItems,
+  fetchPhotos,
+} from "@/lib/job-queries";
+import { ExportDate } from "@/components/LocalDate";
 import { ExportPdfButton } from "@/components/ExportPdfButton";
 import { PhotoThumbGallery } from "@/components/PhotoThumbGallery";
-import { publicJobFileUrl, type JobPhoto } from "@/lib/job-photos";
+import { publicJobFileUrl } from "@/lib/job-photos";
 import {
   compareCanonicalItems,
   compareDoorNames,
   splitStandaloneDoors,
   type Job,
-  type JobDoor,
   type JobDoorItem,
-  type JobDoorItemPhoto,
 } from "@/lib/jobs";
 
 // Public read-only job summary, addressed by the job's share_token
@@ -39,41 +44,15 @@ export default async function SharedJobPage({
 
   if (jobError || !job) notFound();
 
-  const [{ data: doors }, { data: photos }] = await Promise.all([
-    supabase
-      .from("job_doors")
-      .select("*")
-      .eq("job_id", job.id)
-      .order("position", { ascending: true }),
-    supabase
-      .from("job_photos")
-      .select("*")
-      .eq("job_id", job.id)
-      .order("created_at", { ascending: false }),
+  const [doors, photos, items, itemPhotos] = await Promise.all([
+    fetchDoors(supabase, job.id),
+    fetchPhotos(supabase, job.id),
+    fetchItems(supabase, job.id),
+    fetchItemPhotos(supabase, job.id),
   ]);
 
-  const doorIds = (doors ?? []).map((d) => d.id);
-  const { data: items } =
-    doorIds.length === 0
-      ? { data: [] as JobDoorItem[] }
-      : await supabase
-          .from("job_door_items")
-          .select("*")
-          .in("door_id", doorIds)
-          .order("position", { ascending: true });
-
-  const allItems = (items ?? []) as JobDoorItem[];
-
-  const itemIds = allItems.map((it) => it.id);
-  const { data: itemPhotoRows } =
-    itemIds.length === 0
-      ? { data: [] as JobDoorItemPhoto[] }
-      : await supabase
-          .from("job_door_item_photos")
-          .select("*")
-          .in("item_id", itemIds)
-          .order("position", { ascending: true });
-  const allItemPhotos = (itemPhotoRows ?? []) as JobDoorItemPhoto[];
+  const allItems = items.data;
+  const allItemPhotos = itemPhotos.data;
   const totalItems = allItems.length;
   const completedItems = allItems.filter((it) => it.completed_at).length;
   const pct =
@@ -90,7 +69,7 @@ export default async function SharedJobPage({
   }
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
-  const allDoors = (doors ?? []) as JobDoor[];
+  const allDoors = doors.data.toSorted((a, b) => a.position - b.position);
   // One standalone bucket per floor, so collect them all — a find()
   // here would silently drop every gateway outside the first bucket.
   const { realDoors: regularDoors, standaloneDoors } =
@@ -99,7 +78,7 @@ export default async function SharedJobPage({
   const sortedDoors = [...regularDoors].sort((a, b) =>
     compareDoorNames(a.name, b.name),
   );
-  const jobPhotos = ((photos ?? []) as JobPhoto[]).filter((p) => !p.door_id);
+  const jobPhotos = photos.data.filter((p) => !p.door_id);
   const typedJob = job as Job;
 
   // Per-door photo pool: door-level photos plus every item's photos
@@ -143,7 +122,7 @@ export default async function SharedJobPage({
             /^ — /,
             "",
           );
-    for (const p of (photos ?? []) as JobPhoto[]) {
+    for (const p of photos.data) {
       if (!p.door_id) continue;
       pushDoorPhoto(
         p.door_id,
@@ -178,14 +157,6 @@ export default async function SharedJobPage({
   const standalonePhotos = standaloneDoors.flatMap(
     (d) => photosByDoor.get(d.id) ?? [],
   );
-
-  const exportedAt = new Date()
-    .toLocaleDateString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    })
-    .replace(/,/g, "");
 
   return (
     <>
@@ -262,7 +233,7 @@ export default async function SharedJobPage({
           </h1>
         </div>
         <ExportPdfButton
-          documentTitle={`${typedJob.name}${typedJob.number ? ` (${typedJob.number})` : ""} - ${exportedAt}`}
+          documentTitle={`${typedJob.name}${typedJob.number ? ` (${typedJob.number})` : ""}`}
         />
       </header>
 
@@ -273,7 +244,7 @@ export default async function SharedJobPage({
           <h2 className="text-lg font-bold leading-tight">{typedJob.name}</h2>
           <p className="mt-0.5 text-xs text-neutral-500">
             {typedJob.number && <>#{typedJob.number} · </>}Exported{" "}
-            {exportedAt}
+            <ExportDate />
           </p>
         </div>
 

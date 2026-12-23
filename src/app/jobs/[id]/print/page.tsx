@@ -1,8 +1,12 @@
 import { notFound } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { JobPrintView } from "@/components/JobPrintView";
-import type { Job, JobDoor, JobDoorItem } from "@/lib/jobs";
-import type { JobPhoto } from "@/lib/job-photos";
+import {
+  fetchDoors,
+  fetchItems,
+  fetchJob,
+  fetchPhotos,
+} from "@/lib/job-queries";
 
 export default async function JobPrintPage({
   params,
@@ -12,45 +16,25 @@ export default async function JobPrintPage({
   const { id } = await params;
   const supabase = await createClient();
 
-  const [{ data: job, error }, { data: doors }, { data: photos }] =
-    await Promise.all([
-      supabase.from("jobs").select("*").eq("id", id).single(),
-      supabase
-        .from("job_doors")
-        .select("*")
-        .eq("job_id", id)
-        .order("position", { ascending: true })
-        .order("created_at", { ascending: true }),
-      supabase
-        .from("job_photos")
-        .select("*")
-        .eq("job_id", id)
-        .order("created_at", { ascending: true }),
-    ]);
+  const [job, doors, items, photos] = await Promise.all([
+    fetchJob(supabase, id),
+    fetchDoors(supabase, id),
+    fetchItems(supabase, id),
+    fetchPhotos(supabase, id),
+  ]);
 
-  if (error || !job) notFound();
+  if (!job) notFound();
 
-  const doorIds = (doors ?? []).map((d) => d.id);
-  const { data: items } =
-    doorIds.length === 0
-      ? { data: [] as JobDoorItem[] }
-      : await supabase
-          .from("job_door_items")
-          .select("*")
-          .in("door_id", doorIds)
-          .order("position", { ascending: true })
-          .order("created_at", { ascending: true });
-
-  const itemPhotoPaths = (items ?? [])
+  const itemPhotoPaths = items.data
     .map((it) => it.photo_storage_path)
     .filter((p): p is string => Boolean(p));
 
   return (
     <JobPrintView
-      job={job as Job}
-      doors={(doors ?? []) as JobDoor[]}
-      items={(items ?? []) as JobDoorItem[]}
-      photos={(photos ?? []) as JobPhoto[]}
+      job={job}
+      doors={doors.data.toSorted((a, b) => a.position - b.position)}
+      items={items.data}
+      photos={photos.data.toReversed()}
       itemPhotoPaths={itemPhotoPaths}
     />
   );
