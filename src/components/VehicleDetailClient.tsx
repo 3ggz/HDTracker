@@ -469,24 +469,44 @@ export function VehicleDetailClient({
       }
     }
 
-    for (const [displayOrder, item] of nextItems.entries()) {
-      const payload = {
+    const savedById = new Map(
+      lastSavedRef.current.items.map((item) => [item.id, item]),
+    );
+    const rows = nextItems.map((item, displayOrder) => ({
+      id: item.id,
+      payload: {
         vehicle_id: vehicle.id,
         category: item.category,
         name: item.name,
         quantity_text: item.quantity_text,
         display_order: displayOrder,
-      };
-
-      const { error: itemError } = item.id
-        ? await supabase.from("vehicle_items").update(payload).eq("id", item.id)
-        : await supabase.from("vehicle_items").insert(payload);
-
-      if (itemError) {
-        setError(itemError.message);
-        setPending(null);
-        return;
-      }
+      },
+    }));
+    const added = rows.filter((row) => !row.id).map((row) => row.payload);
+    const changed = rows.filter(({ id, payload }) => {
+      const saved = id ? savedById.get(id) : undefined;
+      return (
+        id &&
+        (!saved ||
+          saved.category !== payload.category ||
+          saved.name !== payload.name ||
+          saved.quantity_text !== payload.quantity_text ||
+          saved.display_order !== payload.display_order)
+      );
+    });
+    const results = await Promise.all([
+      ...changed.map(({ id, payload }) =>
+        supabase.from("vehicle_items").update(payload).eq("id", id!),
+      ),
+      ...(added.length > 0
+        ? [supabase.from("vehicle_items").insert(added)]
+        : []),
+    ]);
+    const itemError = results.find((r) => r.error)?.error;
+    if (itemError) {
+      setError(itemError.message);
+      setPending(null);
+      return;
     }
 
     const { data: refreshedItems, error: refreshError } = await supabase
