@@ -22,6 +22,7 @@ export function LiveUpdater({ channelName, table, filter }: Props) {
 
   useEffect(() => {
     const supabase = createClient();
+    let refreshTimer: number | undefined;
     const channel = supabase.channel(channelName);
 
     channel.on(
@@ -35,7 +36,9 @@ export function LiveUpdater({ channelName, table, filter }: Props) {
         ...(filter ? { filter } : {}),
       } as never,
       () => {
-        router.refresh();
+        // One tap can touch many rows; refresh once for the burst.
+        window.clearTimeout(refreshTimer);
+        refreshTimer = window.setTimeout(() => router.refresh(), 250);
       },
     );
 
@@ -56,6 +59,7 @@ export function LiveUpdater({ channelName, table, filter }: Props) {
     document.addEventListener("visibilitychange", onVisible);
 
     return () => {
+      window.clearTimeout(refreshTimer);
       document.removeEventListener("visibilitychange", onVisible);
       void supabase.removeChannel(channel);
     };
