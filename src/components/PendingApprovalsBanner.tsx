@@ -18,7 +18,8 @@ export function PendingApprovalsBanner({
       const { count: nextCount } = await supabase
         .from("user_approvals")
         .select("*", { count: "exact", head: true })
-        .is("approved_at", null);
+        .is("approved_at", null)
+        .is("denied_at", null);
       setCount(nextCount ?? 0);
     }
 

@@ -1,6 +1,7 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { isAdminEmail } from "@/lib/admin";
+import { getSessionUser } from "@/lib/supabase/session";
 
 // /share is the tokenized read-only job view — the token in the URL
 // is the credential, so no session gate. Everything under it stays
@@ -32,11 +33,10 @@ export async function updateSession(request: NextRequest) {
     },
   );
 
-  // Do not put logic between createServerClient and getUser — a session
-  // refresh failure here is hard to trace if other code runs first.
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  // Do not put logic between createServerClient and this call, which
+  // also refreshes an expired session — a refresh failure is hard to
+  // trace if other code runs first.
+  const user = await getSessionUser(supabase);
 
   const path = request.nextUrl.pathname;
   const isAuthPath = PUBLIC_PATH_PREFIXES.some((prefix) =>
