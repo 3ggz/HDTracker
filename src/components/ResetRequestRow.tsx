@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useRouter } from "next/navigation";
+import { LocalDate } from "@/components/LocalDate";
 import {
   approvePasswordReset,
   dismissPasswordReset,
@@ -58,12 +59,12 @@ export function ResetRequestRow({
   const canDismiss = !isFulfilled;
 
   const statusLabel = isFulfilled
-    ? `Completed ${formatDate(request.fulfilled_at!)}`
+    ? <>Completed <LocalDate iso={request.fulfilled_at!} format="date-time" /></>
     : isApproved
-      ? `Approved ${formatDate(request.approved_at!)} — waiting for user`
+      ? <>Approved <LocalDate iso={request.approved_at!} format="date-time" /> — waiting for user</>
       : expired
-        ? `Expired — requested ${formatDate(request.requested_at)}`
-        : `Requested ${formatDate(request.requested_at)}`;
+        ? <>Expired — requested <LocalDate iso={request.requested_at} format="date-time" /></>
+        : <>Requested <LocalDate iso={request.requested_at} format="date-time" /></>;
 
   const statusColor = isFulfilled
     ? "text-emerald-600 dark:text-emerald-400"
@@ -142,15 +143,4 @@ export function ResetRequestRow({
       )}
     </li>
   );
-}
-
-function formatDate(iso: string): string {
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return "";
-  return date.toLocaleString(undefined, {
-    month: "short",
-    day: "numeric",
-    hour: "numeric",
-    minute: "2-digit",
-  });
 }

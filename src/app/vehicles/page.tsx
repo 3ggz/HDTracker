@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/session";
 import { AppHeader } from "@/components/AppHeader";
 import { AddVehicleFab } from "@/components/AddVehicleFab";
 import { LiveUpdater } from "@/components/LiveUpdater";
@@ -10,9 +11,7 @@ import { isAdminEmail } from "@/lib/admin";
 
 export default async function VehiclesPage() {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser(supabase);
   const isAdmin = isAdminEmail(user?.email);
 
   const [{ data: vehicles, error }, pendingApprovals, pendingResets] =
@@ -26,6 +25,7 @@ export default async function VehiclesPage() {
             .from("user_approvals")
             .select("*", { count: "exact", head: true })
             .is("approved_at", null)
+            .is("denied_at", null)
         : Promise.resolve({ count: 0 }),
       isAdmin
         ? supabase

@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/session";
 import { AppHeader } from "@/components/AppHeader";
 import { LiveUpdater } from "@/components/LiveUpdater";
 import { PendingApprovalsBanner } from "@/components/PendingApprovalsBanner";
@@ -12,9 +13,7 @@ import { firstNameFromEmail } from "@/lib/faq-qa";
 
 export default async function FaqQuestionsPage() {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser(supabase);
   const isAdmin = isAdminEmail(user?.email);
 
   const [{ data: questions, error }, pendingApprovals, { data: answerCounts }] =
@@ -30,6 +29,7 @@ export default async function FaqQuestionsPage() {
             .from("user_approvals")
             .select("*", { count: "exact", head: true })
             .is("approved_at", null)
+            .is("denied_at", null)
         : Promise.resolve({ count: 0 }),
       supabase.from("faq_answers").select("question_id"),
     ]);

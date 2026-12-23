@@ -3,6 +3,7 @@ import { SignOutButton } from "./SignOutButton";
 import { ThemeToggle } from "./ThemeToggle";
 import { getBuildVersion } from "@/lib/build-version";
 import { createClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/session";
 import { isAdminEmail } from "@/lib/admin";
 
 export async function AppHeader({
@@ -14,9 +15,7 @@ export async function AppHeader({
   showQuickView?: boolean;
 } = {}) {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser(supabase);
   const isAdmin = isAdminEmail(user?.email);
 
   return (

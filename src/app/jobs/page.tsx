@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/session";
 import { AppHeader } from "@/components/AppHeader";
 import { AddJobFab } from "@/components/AddJobFab";
 import { LiveUpdater } from "@/components/LiveUpdater";
@@ -9,9 +10,7 @@ import { isAdminEmail } from "@/lib/admin";
 
 export default async function JobsPage() {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser(supabase);
   const isAdmin = isAdminEmail(user?.email);
 
   const [{ data: jobs, error }, pendingApprovals] = await Promise.all([
@@ -24,6 +23,7 @@ export default async function JobsPage() {
           .from("user_approvals")
           .select("*", { count: "exact", head: true })
           .is("approved_at", null)
+          .is("denied_at", null)
       : Promise.resolve({ count: 0 }),
   ]);
 

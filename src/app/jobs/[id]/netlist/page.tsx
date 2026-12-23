@@ -2,14 +2,14 @@ import { Fragment } from "react";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import { fetchDoors, fetchItems, fetchJob } from "@/lib/job-queries";
+import { ExportDate } from "@/components/LocalDate";
 import { ExportPdfButton } from "@/components/ExportPdfButton";
 import {
   buildNetworkRows,
   groupNetworkRowsByFloor,
   shouldShowDeviceColumn,
   shouldShowFloorGroups,
-  type Job,
-  type JobDoorItem,
 } from "@/lib/jobs";
 
 // Standalone IP / MAC sheet — one clean table, nothing else. Meant
@@ -24,42 +24,23 @@ export default async function JobNetListPage({
   const { id } = await params;
   const supabase = await createClient();
 
-  const [{ data: job, error }, { data: doors }] = await Promise.all([
-    supabase.from("jobs").select("*").eq("id", id).single(),
-    supabase.from("job_doors").select("id, name, floor").eq("job_id", id),
+  const [typedJob, doors, items] = await Promise.all([
+    fetchJob(supabase, id),
+    fetchDoors(supabase, id),
+    fetchItems(supabase, id),
   ]);
 
-  if (error || !job) notFound();
-  const typedJob = job as Job;
-
-  const doorIds = (doors ?? []).map((d) => d.id);
-  const { data: items } =
-    doorIds.length === 0
-      ? { data: [] as JobDoorItem[] }
-      : await supabase
-          .from("job_door_items")
-          .select("*")
-          .in("door_id", doorIds)
-          .or("ip_address.not.is.null,mac_address.not.is.null");
+  if (!typedJob) notFound();
 
   const rows = buildNetworkRows(
-    (doors ?? []) as { id: string; name: string | null; floor: string | null }[],
-    (items ?? []) as JobDoorItem[],
+    doors.data,
+    items.data.filter((it) => it.ip_address || it.mac_address),
   );
 
   const showDevice = shouldShowDeviceColumn(rows);
   const columnCount = showDevice ? 4 : 3;
   const floorGroups = groupNetworkRowsByFloor(rows);
   const useFloorGroups = shouldShowFloorGroups(floorGroups);
-
-  // Server component is dynamic (ƒ), so this is the moment of export.
-  const exportedAt = new Date()
-    .toLocaleDateString(undefined, {
-      year: "numeric",
-      month: "short",
-      day: "numeric",
-    })
-    .replace(/,/g, "");
 
   return (
     <>
@@ -109,7 +90,7 @@ export default async function JobNetListPage({
           </h1>
         </div>
         <ExportPdfButton
-          documentTitle={`${typedJob.name} IP-MAC list - ${exportedAt}`}
+          documentTitle={`${typedJob.name} IP-MAC list`}
         />
       </header>
 
@@ -121,7 +102,8 @@ export default async function JobNetListPage({
           <p className="mt-0.5 text-sm text-neutral-500 print:text-xs dark:text-neutral-400">
             {typedJob.number && <>#{typedJob.number} · </>}
             IP / MAC list · {rows.length}{" "}
-            {rows.length === 1 ? "device" : "devices"} · Exported {exportedAt}
+            {rows.length === 1 ? "device" : "devices"} · Exported{" "}
+            <ExportDate />
           </p>
         </div>
 

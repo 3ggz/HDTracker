@@ -2,11 +2,12 @@
 
 import { useEffect, useRef, useState } from "react";
 import { requestPrint } from "@/lib/print";
+import { useExportTitle } from "@/lib/use-export-title";
 
 // Same blur + defer trick as the job print toolbar — iOS Safari
 // refuses a second window.print() while the initiating button still
-// holds focus. Optional documentTitle sets the browser tab title so
-// "Save as PDF" defaults to a sensible filename.
+// holds focus. Optional documentTitle, plus today's date, becomes the
+// tab title so "Save as PDF" defaults to a sensible filename.
 export function ExportPdfButton({
   documentTitle,
 }: {
@@ -15,14 +16,7 @@ export function ExportPdfButton({
   const [blocked, setBlocked] = useState(false);
   const stopRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
-    if (!documentTitle) return;
-    const prior = document.title;
-    document.title = documentTitle.replace(/[\\/:*?"<>|]+/g, "-").trim();
-    return () => {
-      document.title = prior;
-    };
-  }, [documentTitle]);
+  useExportTitle(documentTitle);
 
   useEffect(() => () => stopRef.current?.(), []);
 

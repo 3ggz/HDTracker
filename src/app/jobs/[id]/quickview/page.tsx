@@ -1,15 +1,20 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import {
+  fetchDoors,
+  fetchItems,
+  fetchJob,
+  fetchPhotos,
+} from "@/lib/job-queries";
 import { LiveUpdater } from "@/components/LiveUpdater";
 import { PhotoThumbGallery } from "@/components/PhotoThumbGallery";
-import { publicJobFileUrl, type JobPhoto } from "@/lib/job-photos";
+import { publicJobFileUrl } from "@/lib/job-photos";
 import {
   compareCanonicalItems,
   compareDoorNames,
   splitStandaloneDoors,
   type Job,
-  type JobDoor,
   type JobDoorItem,
 } from "@/lib/jobs";
 
@@ -21,37 +26,16 @@ export default async function JobQuickViewPage({
   const { id } = await params;
   const supabase = await createClient();
 
-  const [
-    { data: job, error: jobError },
-    { data: doors },
-    { data: photos },
-  ] = await Promise.all([
-    supabase.from("jobs").select("*").eq("id", id).single(),
-    supabase
-      .from("job_doors")
-      .select("*")
-      .eq("job_id", id)
-      .order("position", { ascending: true }),
-    supabase
-      .from("job_photos")
-      .select("*")
-      .eq("job_id", id)
-      .order("created_at", { ascending: false }),
+  const [job, doors, items, photos] = await Promise.all([
+    fetchJob(supabase, id),
+    fetchDoors(supabase, id),
+    fetchItems(supabase, id),
+    fetchPhotos(supabase, id),
   ]);
 
-  if (jobError || !job) notFound();
+  if (!job) notFound();
 
-  const doorIds = (doors ?? []).map((d) => d.id);
-  const { data: items } =
-    doorIds.length === 0
-      ? { data: [] as JobDoorItem[] }
-      : await supabase
-          .from("job_door_items")
-          .select("*")
-          .in("door_id", doorIds)
-          .order("position", { ascending: true });
-
-  const allItems = (items ?? []) as JobDoorItem[];
+  const allItems = items.data;
   const totalItems = allItems.length;
   const completedItems = allItems.filter((it) => it.completed_at).length;
   const pct = totalItems === 0 ? 0 : Math.round((completedItems / totalItems) * 100);
@@ -83,7 +67,7 @@ export default async function JobQuickViewPage({
     );
 
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL ?? "";
-  const allDoors = (doors ?? []) as JobDoor[];
+  const allDoors = doors.data.toSorted((a, b) => a.position - b.position);
   // There's one standalone bucket per floor now, so collect them all —
   // a find() here would silently drop every gateway not in the first.
   const { realDoors: regularDoors, standaloneDoors } =
@@ -92,7 +76,7 @@ export default async function JobQuickViewPage({
   const sortedDoors = [...regularDoors].sort((a, b) =>
     compareDoorNames(a.name, b.name),
   );
-  const jobPhotos = ((photos ?? []) as JobPhoto[]).filter((p) => !p.door_id);
+  const jobPhotos = (photos.data).filter((p) => !p.door_id);
 
   return (
     <>

@@ -1,5 +1,6 @@
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
+import { getSessionUser } from "@/lib/supabase/session";
 import { AppHeader } from "@/components/AppHeader";
 import { AddFaqFab } from "@/components/AddFaqFab";
 import { LiveUpdater } from "@/components/LiveUpdater";
@@ -12,9 +13,7 @@ import { publicFaqPhotoUrl } from "@/lib/faq-photos";
 
 export default async function FaqPage() {
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+  const user = await getSessionUser(supabase);
   const isAdmin = isAdminEmail(user?.email);
 
   const [{ data: entries, error }, pendingApprovals, { data: photos }] =
@@ -28,6 +27,7 @@ export default async function FaqPage() {
             .from("user_approvals")
             .select("*", { count: "exact", head: true })
             .is("approved_at", null)
+            .is("denied_at", null)
         : Promise.resolve({ count: 0 }),
       supabase
         .from("faq_photos")

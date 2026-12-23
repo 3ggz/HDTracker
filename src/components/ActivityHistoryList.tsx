@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useHydrated } from "@/lib/use-hydrated";
 import {
   formatRelativeTime,
   groupActivitiesByDay,
@@ -36,7 +37,13 @@ export function ActivityHistoryList({
     );
   }, [entries, query]);
 
-  const groups = useMemo(() => groupActivitiesByDay(filtered), [filtered]);
+  // "Today" depends on the device's time zone, which the server can't
+  // know, so the list is grouped only once it's running on the device.
+  const hydrated = useHydrated();
+  const groups = useMemo(
+    () => (hydrated ? groupActivitiesByDay(filtered) : []),
+    [filtered, hydrated],
+  );
 
   return (
     <>
