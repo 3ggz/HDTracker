@@ -16,10 +16,6 @@ import { isAdminEmail } from "@/lib/admin";
 import { firstNameFromEmail } from "@/lib/email";
 import { fetchMapRotations } from "@/lib/map-rotation";
 
-// Auto-detect calls Claude vision with xhigh effort on multi-page PDFs;
-// allow up to 2 minutes so the server action doesn't time out at 10s/60s.
-export const maxDuration = 120;
-
 export default async function JobDetailPage({
   params,
 }: {

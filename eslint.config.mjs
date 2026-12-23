@@ -15,6 +15,7 @@ const eslintConfig = defineConfig([
     // Vendored minified pdf.js worker — not our code; linting a 1 MB
     // minified bundle burns seconds and spews no-this-alias noise.
     "public/pdf.worker.min.mjs",
+    "public/ocr/**",
     // Capacitor native shells + offline fallback (generated).
     "ios/**",
     "android/**",

@@ -93,19 +93,13 @@ If you change the stack, document the reasoning in [OVERVIEW.md](./OVERVIEW.md).
 - **Vitest** for pure logic — quantity parsing / depluralization, autocomplete ranking, GPS validation, photo file validation, activity descriptors, relative time formatting.
 - Trivial UI rendering isn't unit-tested — verify by running the dev server.
 
-## Auto-detect runs on a Supabase Edge Function
+## MAC scanning runs on the phone
 
-The "Auto-detect doors" beta lives in `supabase/functions/auto-detect-doors/` — a Deno function that sends the site-map PDF to Claude vision. It runs there rather than in a Next.js route because Vercel's Hobby tier caps server functions at 10s.
+"Scan MAC" on 5500s reads the label with Tesseract (WebAssembly OCR) in the browser: `src/lib/mac-ocr.ts` runs it and `src/lib/mac.ts` picks the MAC out of the text. No photo goes to a third party and there is no API key. The engine files are copied from `node_modules` into `public/ocr/` (gitignored) by `tools/copy-ocr-assets.mjs`, which runs before `dev` and `build`.
 
-**It does NOT deploy with the rest of the app.** Pushing to `main` deploys the web app to Vercel; the Edge Function only changes when someone runs:
+Only the `000CCC` vendor code may be auto-corrected. Units with `000CCC616…` and `000CCC614…` are installed alongside `617`, so "fixing" later digits to the usual prefix would save a wrong MAC.
 
-```
-supabase functions deploy auto-detect-doors
-```
-
-So a prompt fix committed here has no effect on live detection until that command runs. If detection behaviour doesn't match the prompt in the repo, suspect a stale deploy first.
-
-Detection output feeds the review dialog (`AutoDetectModal`), which is editable — the model's `standaloneItems` (gateways) can be corrected, removed, added to, and given a floor before import. Treat the dialog as the safety net: prompt changes should reduce corrections, not be the only path to a right answer.
+Mark removed cloud AI features (door auto-detect, Claude label reading) on purpose. Don't add one back without asking.
 
 ## Ask before assuming
 

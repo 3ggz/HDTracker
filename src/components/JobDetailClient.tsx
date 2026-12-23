@@ -80,7 +80,7 @@ import { formatMac, isCompleteMac } from "@/lib/mac";
 import {
   MAX_PHOTO_BYTES,
   normalizeImageForUpload,
-  VISION_MAX_DIM,
+  LABEL_SCAN_MAX_DIM,
 } from "@/lib/image-normalize";
 import { Combobox } from "./Combobox";
 import { FloorPicker } from "./FloorPicker";
@@ -98,10 +98,8 @@ import {
   restoreDoorItemAction,
   deleteDoorItemAction,
   restoreDoorAction,
-  scanMacAction,
   type RestoreDoorInput,
 } from "@/app/jobs/[id]/actions";
-import { AutoDetectModal } from "./AutoDetectModal";
 
 // A door can be wired up with more than one 5200 / 3220 exciter, so
 // the quick-add chip for those stays available even after one is
@@ -224,9 +222,6 @@ export function JobDetailClient({
     },
     [],
   );
-  const [autoDetectOpen, setAutoDetectOpen] = useState(false);
-  // Which PDF the user launched auto-detect from (primary or an extra floor).
-  const [autoDetectPath, setAutoDetectPath] = useState<string | null>(null);
   const [newDoorId, setNewDoorId] = useState<string | null>(null);
 
   // Door-creation template registry. HUGS is always pinned at the
@@ -1262,7 +1257,7 @@ export function JobDetailClient({
 
         // No bucket yet on this floor: offer to start one rather than
         // rendering nothing, which left no way to add gateways by hand
-        // on a job that never ran auto-detect.
+        // on a job that has no standalone gear yet.
         const renderAddGearButton = (floor: string | null) => (
           <button
             type="button"
@@ -1733,10 +1728,6 @@ export function JobDetailClient({
           job={job}
           onJobUpdate={(j) => setJob(j)}
           supabaseUrl={supabaseUrl}
-          onOpenAutoDetect={(path) => {
-            setAutoDetectPath(path);
-            setAutoDetectOpen(true);
-          }}
           extras={extraSiteMaps}
           mapRotations={mapRotations}
           onRotate={rotateMap}
@@ -1753,33 +1744,6 @@ export function JobDetailClient({
           }
         />
       </CollapsibleSection>
-
-      <AutoDetectModal
-        jobId={job.id}
-        storagePath={autoDetectPath}
-        open={autoDetectOpen}
-        onClose={() => setAutoDetectOpen(false)}
-        onImported={async () => {
-          const supabase = createClient();
-          const { data: refreshedDoors } = await supabase
-            .from("job_doors")
-            .select("*")
-            .eq("job_id", job.id)
-            .order("position", { ascending: true })
-            .order("created_at", { ascending: true });
-          setDoors((refreshedDoors ?? []) as JobDoor[]);
-          const doorIds = (refreshedDoors ?? []).map((d) => d.id);
-          if (doorIds.length > 0) {
-            const { data: refreshedItems } = await supabase
-              .from("job_door_items")
-              .select("*")
-              .in("door_id", doorIds)
-              .order("position", { ascending: true })
-              .order("created_at", { ascending: true });
-            setItems((refreshedItems ?? []) as JobDoorItem[]);
-          }
-        }}
-      />
 
       <CollapsibleSection
         title={`Job photos (${photos.filter((p) => !p.door_id).length})`}
@@ -3504,8 +3468,7 @@ function DoorCard({
 }
 
 // Lightweight rendering for the synthetic "Miscellaneous" door that
-// the auto-detect import uses for gateways and other unlabeled
-// standalone equipment. Skipping the full DoorCard (drag handles,
+// holds gateways and other unlabeled standalone equipment. Skipping the full DoorCard (drag handles,
 // photo strips, item-detail rows, etc) keeps opening the section
 // instant even with dozens of items, and avoids labelling it as a
 // "door" in the UI when it isn't one.
@@ -4301,9 +4264,9 @@ function DoorItemRow({
 
       {itemSupportsNetworkFields(item.name) && (
         <MacScanButton
-          storagePaths={[...photos]
+          photoUrls={[...photos]
             .sort((a, b) => b.created_at.localeCompare(a.created_at))
-            .map((p) => p.storage_path)}
+            .map((p) => publicJobFileUrl(supabaseUrl, p.storage_path))}
           currentMac={item.mac_address}
           onFound={(mac) => void saveNetworkField("mac_address", mac)}
         />
@@ -5166,7 +5129,6 @@ function SiteMapBody({
   job,
   onJobUpdate,
   supabaseUrl,
-  onOpenAutoDetect,
   extras,
   onExtraAdded,
   onExtraRemoved,
@@ -5177,7 +5139,6 @@ function SiteMapBody({
   job: Job;
   onJobUpdate: (job: Job) => void;
   supabaseUrl: string;
-  onOpenAutoDetect: (storagePath: string) => void;
   extras: JobSiteMap[];
   onExtraAdded: (map: JobSiteMap) => void;
   onExtraRemoved: (id: string) => void;
@@ -5589,33 +5550,9 @@ function SiteMapBody({
                     : "Remove"}
                 </button>
               </div>
-              {selected && (
-                <button
-                  type="button"
-                  onClick={() => onOpenAutoDetect(selected.storagePath)}
-                  className="flex h-12 w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 text-sm font-medium text-white active:scale-[0.98] dark:bg-indigo-500"
-                >
-                  <svg
-                    className="h-4 w-4"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  >
-                    <path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M5.6 18.4l2.1-2.1M16.3 7.7l2.1-2.1" />
-                  </svg>
-                  Auto-detect doors from PDF
-                  <span className="ml-1 text-[10px] font-normal italic opacity-80">
-                    Beta
-                  </span>
-                </button>
-              )}
               {!selected.isPrimary && (
                 <p className="text-center text-[11px] italic text-neutral-500 dark:text-neutral-400">
-                  Annotation editor is scoped to the primary PDF — auto-detect
-                  works from any PDF.
+                  Annotation editor is scoped to the primary PDF.
                 </p>
               )}
             </>
@@ -6671,6 +6608,7 @@ function DeleteJobSection({
 
 // Reads the MAC off a photo of the exciter's label so a tech doesn't
 // have to type twelve hex characters on a phone in a mechanical room.
+// The reading happens on the phone; no photo is sent anywhere for it.
 //
 // Prefers a photo already on the item — techs were photographing the
 // label under the device anyway — and only opens the camera when
@@ -6678,65 +6616,40 @@ function DeleteJobSection({
 // phone for the rear camera directly; on desktop it degrades to a
 // normal file picker.
 function MacScanButton({
-  storagePaths,
+  photoUrls,
   currentMac,
   onFound,
 }: {
-  // Newest first. The server walks them until one reads as a MAC, so
+  // Newest first. They're tried in turn until one reads as a MAC, so
   // a device shot ahead of the label shot isn't a dead end.
-  storagePaths: string[];
+  photoUrls: string[];
   currentMac: string | null;
   onFound: (mac: string) => void;
 }) {
-  const hasPhoto = storagePaths.length > 0;
+  const hasPhoto = photoUrls.length > 0;
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<string | null>(null);
   const cameraInput = useRef<HTMLInputElement>(null);
 
-  async function scanBlob(blob: Blob, filename: string) {
+  async function scan(loadImages: () => Promise<Blob[]>) {
     setScanning(true);
     setError(null);
     setWarning(null);
     try {
-      // Reuse the upload normalizer: it re-encodes to JPEG (which the
-      // vision API accepts) and caps the resolution, so a 12 MP label
-      // shot doesn't get sent whole.
-      const normalized = await normalizeImageForUpload(
-        new File([blob], filename, { type: blob.type || "image/jpeg" }),
-        MAX_PHOTO_BYTES,
-        // Not headed for storage, so keep the resolution the vision
-        // model can actually use — the MAC is small in the frame.
-        VISION_MAX_DIM,
-      );
-      if (!normalized.ok) {
-        setError(normalized.error);
+      const images = await loadImages();
+      const { readMacFromImages } = await import("@/lib/mac-ocr");
+      const reading = await readMacFromImages(images);
+      if (!reading) {
+        setError(
+          "Couldn't find a MAC. Fill the frame with the label, hold the phone level with it, and try again.",
+        );
         return;
       }
-      const buf = await normalized.file.arrayBuffer();
-      let binary = "";
-      const bytes = new Uint8Array(buf);
-      // Chunked: String.fromCharCode(...bytes) blows the argument
-      // limit on anything above a few hundred KB.
-      for (let i = 0; i < bytes.length; i += 8192) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      if (!reading.confident) {
+        setWarning(`Read ${reading.mac} — check it against the label.`);
       }
-      const result = await scanMacAction({
-        kind: "capture",
-        imageBase64: btoa(binary),
-        mediaType: normalized.file.type,
-      });
-      if (!result.ok) {
-        setError(result.error);
-        return;
-      }
-      if (!result.matchedPrefix) {
-        // Didn't start with the 5500's fixed prefix, so it may be a
-        // serial number the model mistook for a MAC. Fill it in but
-        // say so rather than silently trusting it.
-        setWarning(`Read ${result.mac} — check it against the label.`);
-      }
-      onFound(result.mac);
+      onFound(reading.mac);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Couldn't scan that photo.");
     } finally {
@@ -6744,26 +6657,29 @@ function MacScanButton({
     }
   }
 
-  async function scanExistingPhotos() {
-    if (storagePaths.length === 0) return;
-    setScanning(true);
-    setError(null);
-    setWarning(null);
-    try {
-      const result = await scanMacAction({ kind: "stored", storagePaths });
-      if (!result.ok) {
-        setError(result.error);
-        return;
-      }
-      if (!result.matchedPrefix) {
-        setWarning(`Read ${result.mac} — check it against the label.`);
-      }
-      onFound(result.mac);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Couldn't scan those photos.");
-    } finally {
-      setScanning(false);
-    }
+  function scanNewPhoto(file: File) {
+    void scan(async () => {
+      // Decodes HEIC on phones whose browser can't.
+      const normalized = await normalizeImageForUpload(
+        file,
+        MAX_PHOTO_BYTES,
+        LABEL_SCAN_MAX_DIM,
+      );
+      if (!normalized.ok) throw new Error(normalized.error);
+      return [normalized.file];
+    });
+  }
+
+  function scanExistingPhotos() {
+    void scan(() =>
+      Promise.all(
+        photoUrls.slice(0, 4).map(async (url) => {
+          const res = await fetch(url);
+          if (!res.ok) throw new Error("Couldn't load the saved photo.");
+          return res.blob();
+        }),
+      ),
+    );
   }
 
   return (
@@ -6773,7 +6689,7 @@ function MacScanButton({
           type="button"
           disabled={scanning}
           onClick={() =>
-            hasPhoto ? void scanExistingPhotos() : cameraInput.current?.click()
+            hasPhoto ? scanExistingPhotos() : cameraInput.current?.click()
           }
           className="flex h-8 flex-1 items-center justify-center gap-1.5 rounded-md border border-neutral-300 text-[11px] font-medium text-neutral-700 active:bg-neutral-100 disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-300 dark:active:bg-neutral-800"
         >
@@ -6833,7 +6749,7 @@ function MacScanButton({
         onChange={(e) => {
           const file = e.target.files?.[0];
           e.target.value = "";
-          if (file) void scanBlob(file, file.name);
+          if (file) scanNewPhoto(file);
         }}
       />
     </div>

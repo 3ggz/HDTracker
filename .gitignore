@@ -49,3 +49,6 @@ next-env.d.ts
 
 # Supabase CLI scratch (project ref cache from `functions deploy`)
 supabase/.temp/
+
+# OCR engine files, copied from node_modules at build time
+/public/ocr/

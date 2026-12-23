@@ -44,6 +44,54 @@ export type MacScanResult = {
   matchedPrefix: boolean;
 };
 
+// Every device MAC on these jobs starts with this vendor code. The
+// digits after it vary more than EXCITER_MAC_PREFIX suggests (616 and
+// 614 units are installed too), so only these six are safe to repair.
+const VENDOR_CODE = "000CCC";
+
+export function isVendorMac(raw: string): boolean {
+  const hex = stripMac(raw);
+  return hex.length === MAC_LENGTH && hex.startsWith(VENDOR_CODE);
+}
+
+// Letters OCR substitutes for hex digits. None of them are valid hex,
+// so mapping them can't overwrite a character that was read correctly.
+const LOOKALIKES: Record<string, string> = {
+  O: "0",
+  Q: "0",
+  I: "1",
+  L: "1",
+  Z: "2",
+  S: "5",
+  G: "6",
+};
+
+function mismatches(a: string, b: string): number {
+  let n = 0;
+  for (let i = 0; i < b.length; i++) if (a[i] !== b[i]) n++;
+  return n;
+}
+
+// Handles OCR noise: lookalike letters anywhere, and one wrong
+// character inside the vendor code. The six digits that identify the
+// unit are never altered beyond the lookalike mapping.
+function findVendorMac(upper: string): string | null {
+  let repaired: string | null = null;
+  for (const line of upper.split("\n")) {
+    const chars = line
+      .replace(/[^0-9A-Z]/g, "")
+      .replace(/[OQILZSG]/g, (c) => LOOKALIKES[c]);
+    for (let i = 0; i + MAC_LENGTH <= chars.length; i++) {
+      const window = chars.slice(i, i + MAC_LENGTH);
+      if (!/^[0-9A-F]+$/.test(window.slice(VENDOR_CODE.length))) continue;
+      const off = mismatches(window, VENDOR_CODE);
+      if (off === 0) return window;
+      if (off === 1) repaired ??= VENDOR_CODE + window.slice(VENDOR_CODE.length);
+    }
+  }
+  return repaired;
+}
+
 // Pull a 5500's MAC out of whatever text came back from OCR.
 //
 // Deliberately not a single regex over the raw string: labels wrap,
@@ -70,7 +118,15 @@ export function extractExciterMac(text: string): MacScanResult | null {
   const withPrefix = candidates.find((c) => c.startsWith(EXCITER_MAC_PREFIX));
   if (withPrefix) return { mac: formatMac(withPrefix), matchedPrefix: true };
 
-  // No prefix match. Fall back to a value explicitly labelled MAC, so
+  const vendorMac = findVendorMac(upper);
+  if (vendorMac) {
+    return {
+      mac: vendorMac,
+      matchedPrefix: vendorMac.startsWith(EXCITER_MAC_PREFIX),
+    };
+  }
+
+  // No vendor match. Fall back to a value explicitly labelled MAC, so
   // a serial number elsewhere on the label doesn't get picked up.
   const labelled = upper.match(
     /MAC[^0-9A-F]{0,12}((?:[0-9A-F]{2}[:.\-\s]?){6})/,

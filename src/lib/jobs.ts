@@ -46,8 +46,8 @@ export type JobDoorItem = {
 // networked device on a HUGS door; extend this test if more device
 // families grow network config later.
 // Doors with this exact name aren't doors — they're the synthetic
-// bucket holding standalone equipment (gateways and similar) that the
-// auto-detect import can't attach to a real opening.
+// bucket holding standalone equipment (gateways and similar) that
+// don't belong to a real opening.
 //
 // There is one per floor, plus one with a null floor for gear nobody
 // has placed yet. Reusing job_doors.floor rather than inventing a
@@ -127,12 +127,6 @@ export const CANONICAL_ITEM_ORDER: readonly string[] = [
   "Door contact",
   "REX",
 ];
-
-// Door labels starting with E are elevators (REX). Everything else
-// — D, S (stairwells), SW/SX/SB/ST etc. — uses a door contact.
-export function doorContactItemForName(doorName: string): "Door contact" | "REX" {
-  return /^e/i.test(doorName.trim()) ? "REX" : "Door contact";
-}
 
 export function compareCanonicalItems(
   a: { name: string; position: number },
