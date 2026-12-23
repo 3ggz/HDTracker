@@ -161,4 +161,25 @@ describe("extractExciterMac", () => {
     expect(extractExciterMac("")).toBeNull();
     expect(extractExciterMac("S/N 1234567890AB")).toBeNull();
   });
+
+  it("repairs letters OCR confuses with digits", () => {
+    expect(extractExciterMac("MAC: OOOCCC6I7ABG")).toEqual({
+      mac: "000CCC617AB6",
+      matchedPrefix: true,
+    });
+  });
+
+  it("tolerates one bad character in the vendor code", () => {
+    expect(extractExciterMac("MAC: 0D0CCC617AB6")?.mac).toBe("000CCC617AB6");
+  });
+
+  // 616 and 614 units are installed too; forcing them to 617 would
+  // save a MAC that belongs to a different device.
+  it("never rewrites the digits after the vendor code", () => {
+    expect(extractExciterMac("MAC: 000CCC6168C1")).toEqual({
+      mac: "000CCC6168C1",
+      matchedPrefix: false,
+    });
+    expect(extractExciterMac("OOOCCC6147CF")?.mac).toBe("000CCC6147CF");
+  });
 });

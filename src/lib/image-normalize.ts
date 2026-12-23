@@ -205,11 +205,10 @@ async function encodeJpeg(
   }
 }
 
-// Claude Opus 5 reads images up to 2576px on the long edge. Storage
-// caps at MAX_DIM because an inventory photo doesn't need more, but a
-// photo being read for a 12-character MAC does — the label is often a
-// small part of the frame.
-export const VISION_MAX_DIM = 2576;
+// Storage caps at MAX_DIM because an inventory photo doesn't need more,
+// but a photo being read for a 12-character MAC does — the label is
+// often a small part of the frame.
+export const LABEL_SCAN_MAX_DIM = 2576;
 
 export async function normalizeImageForUpload(
   file: File,
